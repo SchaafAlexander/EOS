@@ -228,6 +228,10 @@ test procedure. These changes are not yet a tagged release.
   `start_solution_datetime` is echoed without it, also when the run aligns it with the previous
   solution.
 - Restored JSON measurements retain their timestamps and values.
+- The local PV forecast keeps snow coverage that measured production confirmed when the
+  modelled ground snow depth dips below `snow_threshold_depth_cm` for a few hours. Before, one
+  such row cleared the modules in the forecast until the next daylight measurement
+  ([#1607](https://github.com/Akkudoktor-EOS/EOS/issues/1607)).
 - Configuration updates made at runtime, e.g. by `PUT /v1/config`, are no longer discarded when the
   same configuration key is set in the EOS configuration file or in the environment
   ([#1303](https://github.com/Akkudoktor-EOS/EOS/issues/1303)).
