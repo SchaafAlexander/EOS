@@ -947,7 +947,8 @@ of the past hours:
   runs, often for hours without any melt. The coverage then only falls through
   the slide model, through production that shows clearer modules, through fresh
   snowfall, or once the modelled ground has been snow-free for twice
-  `snow_feedback_memory_hours` in a row.
+  `snow_feedback_memory_hours` in a row. A snow-free ground above +1 °C counts
+  as a thaw and clears the modules at once.
 
 Intervals with possible snow are excluded from the calibration fit, so snow is
 never learned as a permanent model loss. Meter jumps larger than the plant can

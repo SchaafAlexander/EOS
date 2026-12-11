@@ -303,9 +303,9 @@ def test_short_dip_in_modelled_snow_depth_keeps_measured_coverage():
 
 
 def test_measured_coverage_still_slides_off_while_modelled_ground_is_clear():
-    """Only the dip is ignored: warm weather still clears the modules through the slide model."""
+    """Only the dip is ignored: just above freezing the modules still clear by sliding."""
     depth = np.array([3.0, 3.0, 3.0] + [0.0] * 40)
-    coverage = _measured_snow_run(depth, temp_c=5.0)
+    coverage = _measured_snow_run(depth, temp_c=0.5)
 
     assert coverage[3] > 0.5
     assert np.all(np.diff(coverage[3:]) <= 1e-12)
@@ -402,13 +402,14 @@ def test_confirming_measurements_keep_the_protection_alive():
     assert extended[0, 3:].min() > 0.5
 
 
-def test_warm_weather_clears_confirmed_coverage_through_the_slide_model():
-    """No reset is needed for a real thaw: above freezing the slide model removes the snow."""
-    coverage = _measured_snow_run(np.array([3.0, 3.0, 3.0] + [0.0] * 40), temp_c=5.0)
+def test_ground_clear_above_the_thaw_temperature_resets_confirmed_coverage():
+    """Above SNOW_CONFIRMED_MAX_TEMP_C a clear modelled ground is a thaw, not model noise."""
+    depth = np.array([3.0, 3.0, 3.0] + [0.0] * 40)
+    warm = _measured_snow_run(depth, temp_c=5.0)
+    cold = _measured_snow_run(depth, temp_c=1.0)
 
-    assert coverage[3] > 0.5
-    assert coverage[-1] == 0.0
-    assert np.all(np.diff(coverage[3:]) <= 1e-12)
+    assert np.all(warm[3:] == 0.0)
+    assert cold[3] > 0.5
 
 
 def test_clearing_evidence_lets_the_ground_clear_reset_apply_again():
@@ -451,19 +452,14 @@ async def test_issue_1607_real_dip_keeps_the_confirmed_snow_for_the_night_plan(s
 
 
 @pytest.mark.asyncio
-async def test_real_thaw_keeps_the_snow_the_plant_still_shows(snow_instance):
-    """Real data: on 12-01 the modelled ground clears at noon at +3 degC, the modules do not.
+async def test_real_thaw_clears_the_modules_for_the_next_day(snow_instance):
+    """Real data: on 12-01 the modelled ground clears at noon at +3 degC.
 
-    The plant made 0.8 kWh after 10:00. The confirmed coverage holds for the afternoon, and
-    the mild night still clears it for 12-02, when the plant made 11.5 kWh.
+    Above SNOW_CONFIRMED_MAX_TEMP_C that resets the coverage, although the plant still showed
+    snow that afternoon (0.8 kWh after 10:00). The next day, when the plant made 11.5 kWh,
+    is forecast clear.
     """
     fixture = load_fixture(FIXTURE_NOV)
-    clear = await run_at(snow_instance, "2026-12-01 12:00", None, fixture, snow_enabled=False)
-    noon = await run_at(snow_instance, "2026-12-01 12:00", "thaw_noon", fixture)
-    afternoon = ("2026-12-01 12:00", "2026-12-01 17:00")
-    assert measured_kwh(fixture, *afternoon) < 1.0
-    assert window_kwh(noon, *afternoon) < 0.3 * window_kwh(clear, *afternoon)
-
     night_clear = await run_at(
         snow_instance, "2026-12-01 22:00", None, fixture, snow_enabled=False
     )
