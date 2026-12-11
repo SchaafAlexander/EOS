@@ -78,6 +78,17 @@ OPENMETEO_SNOW_VARIABLES = ("snowfall", "snow_depth")
 # Snow feedback warns when the newest PV meter reading is older than this.
 SNOW_FEEDBACK_STALE_HOURS = 3
 
+# Measured coverage from which production counts as confirming snow on the modules.
+SNOW_CONFIRMED_MIN_COVERAGE = 0.2
+
+# Confirmed snow survives a modelled clear ground only up to this air temperature [degC].
+# Below it a clear ground is weather-model noise (no melt); above it the snow is thawing.
+SNOW_CONFIRMED_MAX_TEMP_C = 1.0
+
+# Confirmed snow ends after this many feedback memories of uninterrupted modelled clear
+# ground, whatever the temperature.
+SNOW_CONFIRMED_CLEAR_GROUND_MEMORIES = 2.0
+
 # Calibration warns when the common PV meter period ended longer ago than this.
 CALIBRATION_STALE_HOURS = 24
 
@@ -1682,10 +1693,12 @@ class PVForecastAkkudoktorLocal(PVForecastProvider[PVForecastDataRecordT]):
         fresh snowfall resets it.
 
         Coverage that measurements have confirmed (raised, or matched while the model
-        was covered) is not reset by the ground-clear rule, because modelled ground
-        snow depth is unreliable and can dip for hours. It only falls through the
-        slide model, through clearing evidence, or - once the modelled ground has been
-        clear for more than twice ``feedback_memory_hours`` in a row - the reset.
+        was covered) is not reset by the ground-clear rule while the air is at or below
+        ``SNOW_CONFIRMED_MAX_TEMP_C``, because modelled ground snow depth is unreliable
+        and can dip for hours without any melt. It then only falls through the slide
+        model, through clearing evidence, or - once the modelled ground has been clear
+        for more than twice ``feedback_memory_hours`` in a row - the reset. A
+        ground-clear row above that temperature is a thaw and resets as in pvlib.
 
         Args:
             snowfall_cm: Snowfall per row [cm], shape (N,).
@@ -1735,23 +1748,25 @@ class PVForecastAkkudoktorLocal(PVForecastProvider[PVForecastDataRecordT]):
 
         state = np.zeros(planes, dtype=float)
         corrections = 0
-        # Measured coverage from which the snow counts as confirmed by the plant.
-        snow_confirmed_min = 0.2
         # Learned slide damping: 1.0 is the plain NREL slide rate. When the plant shows
         # more snow than the model, the snow evidently slides slower than modelled; the
         # damping then fades back to 1.0 with the time since that observation.
         damping_observed = 1.0
         damping_row = 0
         # Measured production has confirmed snow on the modules. Weather models flip
-        # their ground snow depth between runs, so while this holds a ground-clear row
-        # must not reset the coverage; it then falls only through the slide model or
-        # through production evidence. A long uninterrupted ground-clear period is a
-        # real thaw and ends it, as do clearing evidence and fresh snowfall.
+        # their ground snow depth between runs, so while this holds a cold ground-clear
+        # row must not reset the coverage; it then falls only through the slide model or
+        # through production evidence. A ground-clear row above SNOW_CONFIRMED_MAX_TEMP_C
+        # (a thaw), a long uninterrupted ground-clear period, clearing evidence and fresh
+        # snowfall end it.
         confirmed = False
         clear_run = 0
+        clear_run_limit = SNOW_CONFIRMED_CLEAR_GROUND_MEMORIES * feedback_memory_hours
         for row in range(rows):
             clear_run = clear_run + 1 if ground_clear[row] else 0
-            if clear_run * interval_hours > 2.0 * feedback_memory_hours:
+            if clear_run * interval_hours > clear_run_limit or (
+                ground_clear[row] and temp_air[row] > SNOW_CONFIRMED_MAX_TEMP_C
+            ):
                 confirmed = False
             if covered[row]:
                 # Fresh snow restarts the physical model.
@@ -1784,7 +1799,7 @@ class PVForecastAkkudoktorLocal(PVForecastProvider[PVForecastDataRecordT]):
             observed = float(np.clip(1.0 - ratio, 0.0, 1.0))
             if abs(observed - modelled) < 0.02:
                 # Agreeing with a covered model confirms the snow just as well.
-                confirmed = observed >= snow_confirmed_min
+                confirmed = observed >= SNOW_CONFIRMED_MIN_COVERAGE
                 clear_run = 0 if confirmed else clear_run
                 continue
             if observed > modelled:
@@ -1801,7 +1816,7 @@ class PVForecastAkkudoktorLocal(PVForecastProvider[PVForecastDataRecordT]):
                 damping_observed *= 1.0 - feedback_gain
                 damping_row = row
             state = np.clip(state, 0.0, 1.0)
-            confirmed = observed >= snow_confirmed_min
+            confirmed = observed >= SNOW_CONFIRMED_MIN_COVERAGE
             clear_run = 0 if confirmed else clear_run
             corrections += 1
 
