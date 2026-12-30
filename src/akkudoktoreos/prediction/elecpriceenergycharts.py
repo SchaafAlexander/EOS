@@ -14,7 +14,7 @@ from typing import Any, Callable, List, Optional, Union
 import pandas as pd
 import requests
 from loguru import logger
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from akkudoktoreos.config.configabc import SettingsBaseModel
 from akkudoktoreos.core.pydantic import PydanticBaseModel
@@ -35,6 +35,7 @@ class EnergyChartsBiddingZones(StrEnum):
     DK1 = "DK1"
     DK2 = "DK2"
     FR = "FR"
+    HR = "HR"
     HU = "HU"
     IT_North = "IT-NORTH"
     NL = "NL"
@@ -51,6 +52,22 @@ class EnergyChartsElecPrice(PydanticBaseModel):
     unit: str
     deprecated: bool
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_missing_prices(cls, data: Any) -> Any:
+        """Drop the slots Energy-Charts has no price for, which it returns as ``null``."""
+        if not isinstance(data, dict):
+            return data
+        unix_seconds, price = data.get("unix_seconds"), data.get("price")
+        if not isinstance(unix_seconds, list) or not isinstance(price, list) or None not in price:
+            return data
+        priced = [slot for slot in zip(unix_seconds, price) if slot[1] is not None]
+        return {
+            **data,
+            "unix_seconds": [seconds for seconds, _ in priced],
+            "price": [value for _, value in priced],
+        }
+
 
 class ElecPriceEnergyChartsCommonSettings(SettingsBaseModel):
     """Common settings for Energy Charts electricity price provider."""
@@ -60,7 +77,7 @@ class ElecPriceEnergyChartsCommonSettings(SettingsBaseModel):
         json_schema_extra={
             "description": (
                 "Bidding Zone: 'AT', 'BE', 'CH', 'CZ', 'DE-LU', 'DE-AT-LU', 'DK1', 'DK2', 'FR', "
-                "'HU', 'IT-NORTH', 'NL', 'NO2', 'PL', 'SE4' or 'SI'"
+                "'HR', 'HU', 'IT-NORTH', 'NL', 'NO2', 'PL', 'SE4' or 'SI'"
             ),
             "examples": ["AT"],
         },
@@ -334,7 +351,23 @@ class ElecPriceEnergyCharts(ElecPriceProvider):
         else:
             needs_update = True
 
+        if (
+            needs_update
+            and not force_update
+            and self.highest_orig_datetime
+            and self._requests_paused()
+        ):
+            logger.info(
+                "ElecPriceEnergyCharts: the source did not answer, next request not before {}",
+                self._request_paused_until,
+            )
+            needs_update = False
+
         if needs_update:
+            if self.highest_orig_datetime:
+                # An outage leaves days after the newest published price. Ask from there, so the
+                # prices replace what was extrapolated for them.
+                start_datetime = min(start_datetime, to_datetime(self.highest_orig_datetime))
             logger.info(
                 "Update ElecPriceEnergyCharts is needed, last in history: {}, "
                 "force_update={}, start_datetime={}",
@@ -344,6 +377,7 @@ class ElecPriceEnergyCharts(ElecPriceProvider):
             )
 
             # Get Energy-Charts electricity price data
+            self._request_paused_until = None
             try:
                 energy_charts_data = await self._fetch_forecast(
                     start_date=to_datetime(start_datetime, as_string="YYYY-MM-DD"),
@@ -365,6 +399,7 @@ class ElecPriceEnergyCharts(ElecPriceProvider):
             except Exception as exc:
                 if self.highest_orig_datetime is None:
                     raise
+                self._pause_requests(exc)
                 logger.warning(
                     "Energy-Charts electricity price update failed ({}); keeping "
                     "existing history until {} and extrapolating the remaining "

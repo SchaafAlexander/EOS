@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Optional, Union
 
 import requests
-from fasthtml.common import Div
+from fasthtml.common import A, Button, Div, Form, Input, Label, Option, Select
 from monsterui.franken import (
     H3,
     Card,
@@ -33,7 +33,11 @@ from monsterui.franken import (
 )
 
 from akkudoktoreos.config.config import ConfigEOS
-from akkudoktoreos.config.readiness import ConfigReadiness
+from akkudoktoreos.config.readiness import (
+    PLANE_REQUIREMENTS,
+    PV_PLANES,
+    ConfigReadiness,
+)
 from akkudoktoreos.server.dash.components import (
     Badge,
     ConfigButton,
@@ -44,12 +48,22 @@ from akkudoktoreos.server.dash.configuration import (
     config_card,
     config_entry_change,
     config_update,
+    config_update_latest,
     create_config_details,
     get_config,
     remember_eos_server,
 )
 from akkudoktoreos.server.dash.context import request_url_for
+from akkudoktoreos.server.dash.geocoding import (
+    Location,
+    LocationServiceError,
+    search_locations,
+)
 from akkudoktoreos.server.dash.markdown import Markdown
+from akkudoktoreos.server.dash.translation import LANGUAGE, LANGUAGES
+from akkudoktoreos.server.dash.translation import translate as tr
+from akkudoktoreos.server.dash.translation import translate_readiness
+from akkudoktoreos.server.location import coordinates
 
 WIZARD_PATH = "/eosdash/wizard"
 
@@ -230,11 +244,20 @@ EOS predicts the yield of your PV system. Select who makes the forecast with
 
 The most important settings of a plane:
 
-- `peakpower` - nominal power of the modules of the plane in kW.
+- `peakpower` - nominal power of the modules of the plane in kW. **Peak power from modules**
+  below the planes calculates it from the number of modules and the Wp of one module.
+  `PVForecastPVLib` does not use it: there, set `module_model`, `modules_per_string` and
+  `strings_per_inverter` instead.
 - `surface_azimuth` - orientation, clockwise from north: north = 0, east = 90, south = 180,
   west = 270.
 - `surface_tilt` - tilt from the horizontal in degrees: 0 is flat, 90 is vertical.
 - `inverter_paco` - AC power rating of the inverter in W.
+
+To read `surface_azimuth` from a map, open an aerial view with north at the top and find the side
+of the roof with the modules. The direction from the ridge down to the gutter is the one you need:
+to the right is 90, to the bottom 180, to the left 270, and halfway between right and bottom 135.
+On a flat roof, take the direction the modules face. An estimate is enough: being off by 10° changes
+the yield only by a few percent.
 
 If you have no PV system, EOS needs a forecast of zeros: select `PVForecastImport` and set
 `pvforecast.pvforecastimport.import_json` to `{"pvforecast_ac_power": [0, 0, 0]}`, with a zero
@@ -297,8 +320,8 @@ Select the service with `weather.provider`: `BrightSky`, `ClearOutside` or `Open
 retrieve the forecast for your location, `WeatherImport` takes a forecast you provide.
 """,
         example="""
-To use Open-Meteo set `weather.provider` to `OpenMeteo`. The provider needs no further
-settings; it takes the location from the **Location** step.
+To use Open-Meteo, select `OpenMeteo` from the list and press **Set**. It uses the
+location from the **Location** step.
 """,
         config_names=("weather.provider",),
         choices=(
@@ -557,11 +580,13 @@ step.
         intro="""
 Skip this step if you do not use Home Assistant.
 
-**EOS must run as a Home Assistant add-on.** The Home Assistant adapter talks to Home
-Assistant through the API of the add-on system, with the access Home Assistant grants the
-add-on. There is no setting for an address or a token. If EOS runs somewhere else, remove
-`HomeAssistant` from `adapter.provider` and let Home Assistant send the measurements with
-`PUT /v1/measurement/value`, e.g. with a `rest_command`.
+**As a Home Assistant add-on** EOS talks to Home Assistant through the API of the add-on
+system, with the access Home Assistant grants the add-on: leave `base_url` and `token` empty.
+**If EOS runs somewhere else**, e.g. next to Home Assistant Container, set `base_url` to the
+address of Home Assistant, e.g. `http://homeassistant.local:8123`, and `token` to a long-lived
+access token (Home Assistant: *Profile → Security → Long-lived access tokens*). Instead of the
+configuration file, the token can also come from the environment variable
+`EOS_ADAPTER__HOMEASSISTANT__TOKEN`.
 
 Select `HomeAssistant` in `adapter.provider` (step **Measurements**). Before each energy
 management run EOS then **reads** from Home Assistant:
@@ -576,7 +601,8 @@ management run EOS then **reads** from Home Assistant:
 - `config_entity_ids` - optional: configuration values taken from entities, e.g. a battery
   capacity an integration reports. The key is the path of the setting with `/`, and devices
   are addressed by their `device_id`:
-  `devices/batteries/battery1/profile_adjustment/nominal_capacity_wh`.
+  `devices/batteries/battery1/profile_adjustment/nominal_capacity_wh`. For settings in W,
+  Wh, kW or kWh, EOS converts the unit of the entity, e.g. from kW to W.
 
 After each run EOS **writes** to Home Assistant:
 
@@ -621,7 +647,7 @@ In EOS set:
 - `device_instruction_entity_ids` = `["sensor.eos_battery1"]`
 
 Then let Home Assistant follow the instruction. The state is the operation mode, the attribute
-`operation_mode_factor` is the share of the rated power:
+`operation_mode_factor` is the share of the highest power EOS plans the battery with:
 
 - `self_consumption` - the battery supplies the house with at most the factor of its power.
 - `forced_charge` - charge from the grid with the factor of the charging power.
@@ -631,7 +657,8 @@ Then let Home Assistant follow the instruction. The state is the operation mode,
 
 An automation must handle every mode: a battery that discharges while EOS asks for `idle` or
 `non_export` is empty when EOS has planned to use it. Replace the actions with the ones of your
-inverter integration, and `5000` with the power of your battery in W:
+inverter integration, and `5000` with this power in W. It is the power of your battery in EOS. If
+EOS gets the battery temperature, the power is lower in cold and heat: `5000` is then too much.
 
 ```yaml
 automation:
@@ -703,6 +730,8 @@ This is only the basis of a control: also decide what your inverter shall do whe
 send new instructions, e.g. because it is stopped.
 """,
         config_names=(
+            "adapter.homeassistant.base_url",
+            "adapter.homeassistant.token",
             "adapter.homeassistant.device_measurement_entity_ids",
             "adapter.homeassistant.load_emr_entity_ids",
             "adapter.homeassistant.pv_production_emr_entity_ids",
@@ -804,10 +833,254 @@ def save_config(eos_host: str, eos_port: Union[str, int]) -> Any:
             detail = result.json().get("detail", result.text)
         except ValueError:
             detail = result.text
-        return Error(f"Can not save the configuration on '{eos_host}': {e}, {detail}")
+        return Error(
+            tr(
+                "Can not save the configuration on '{host}': {error}, {detail}",
+                host=eos_host,
+                error=e,
+                detail=detail,
+            )
+        )
     except Exception as e:
-        return Error(f"Can not save the configuration on '{eos_host}': {e}")
-    return Success(f"Saved the configuration to '{config_file_path}' on '{eos_host}'.")
+        return Error(
+            tr("Can not save the configuration on '{host}': {error}", host=eos_host, error=e)
+        )
+    return Success(
+        tr(
+            "Saved the configuration to '{path}' on '{host}'.",
+            path=config_file_path,
+            host=eos_host,
+        )
+    )
+
+
+def peakpower_from_modules(modules: Any, module_power: Any) -> float:
+    """Return the peak power in kW of a number of modules of the same power.
+
+    Args:
+        modules: Number of modules, a positive integer.
+        module_power: Peak power of one module in Wp, a positive number.
+
+    Raises:
+        ValueError: A value is missing or out of range.
+    """
+    try:
+        count = int(str(modules))
+        power = float(str(module_power).replace(",", "."))
+    except ValueError:
+        raise ValueError(tr("Enter the number of modules and the Wp of one module.")) from None
+    if count < 1 or not 0.0 < power <= 2000.0:
+        raise ValueError(
+            tr(
+                "The number of modules must be at least 1 and the Wp of one module between 0 and 2000."
+            )
+        )
+    return round(count * power / 1000.0, 3)
+
+
+def set_peakpower_from_modules(eos_host: str, eos_port: Union[str, int], data: dict) -> Any:
+    """Set the peak power of a plane from its module count and the Wp of one module.
+
+    Args:
+        eos_host (str): The hostname of the EOS server.
+        eos_port (Union[str, int]): The port of the EOS server.
+        data (dict): Request data with the index of the plane in ``plane``, the planes as the form
+            showed them as JSON text in ``shown``, the number of modules in ``modules`` and the
+            Wp of one module in ``module_power``.
+
+    Returns:
+        A success or an error message.
+    """
+    try:
+        peakpower = peakpower_from_modules(data.get("modules"), data.get("module_power"))
+    except ValueError as e:
+        return Error(str(e))
+    index = str(data.get("plane"))
+    try:
+        shown = json.loads(data["shown"])[int(index)]
+    except (IndexError, KeyError, TypeError, ValueError):
+        return Error(tr("Select a plane."))
+    # EOS adds planes up to an index that does not exist, so the plane has to be the one shown.
+    config_entry_change(
+        eos_host,
+        eos_port,
+        {
+            "key": PV_PLANES,
+            "action": "change_entry",
+            "entry_key": index,
+            "entry": json.dumps(shown),
+            "change": json.dumps({"peakpower": peakpower}),
+        },
+    )
+    error = config_update_latest[PV_PLANES]["error"]
+    if error:
+        return Error(str(error))
+    key = f"{PV_PLANES}.{index}.peakpower"
+    # The card of the value would still show the error of an earlier change
+    config_update_latest.pop(key, None)
+    return Success(tr("Set {key} to {value} kW.", key=key, value=peakpower))
+
+
+def location_search(
+    data: dict, eos_host: str, eos_port: Union[str, int]
+) -> tuple[list[Location], Any]:
+    """Handle a search or apply a selected location through the EOS configuration API."""
+    action = data.get("action")
+    if action == "search_location":
+        try:
+            locations = search_locations(str(data.get("location_query", "")), LANGUAGE.get())
+        except ValueError:
+            return [], Error(
+                tr("Enter a place or postal code with 2 to 120 characters, or try again.")
+            )
+        except (LocationServiceError, requests.RequestException):
+            return [], Error(
+                tr("Location search is unavailable. Try again or enter coordinates manually.")
+            )
+        if not locations:
+            return [], P(tr("No places found. Try another search or enter coordinates manually."))
+        return locations, None
+    if action == "apply_location":
+        try:
+            lat, lon = coordinates(data.get("latitude"), data.get("longitude"))
+            response = requests.put(
+                f"http://{eos_host}:{eos_port}/v1/config",
+                json={"general": {"latitude": lat, "longitude": lon}},
+                timeout=10,
+            )
+            response.raise_for_status()
+        except (ValueError, TypeError, OverflowError, requests.RequestException):
+            return [], Error(
+                tr(
+                    "Could not confirm the location update. Check the displayed coordinates before trying again."
+                )
+            )
+        return [], Success(tr("Location applied. You can adjust the coordinates below."))
+    return [], None
+
+
+def _apply_location_button(latitude: float, longitude: float) -> Button:
+    """Apply a confirmed pair from either location source through the same wizard action."""
+    return ConfigButton(
+        tr("Use this location"),
+        hx_post=request_url_for(WIZARD_PATH),
+        hx_target="#page-content",
+        hx_swap="innerHTML",
+        hx_vals=json.dumps(
+            {"action": "apply_location", "latitude": latitude, "longitude": longitude}
+        ),
+    )
+
+
+def _homeassistant_location_preview(eos_host: str, eos_port: Union[str, int]) -> Div:
+    """Ask the selected EOS server for a preview, leaving the rest of the form in place."""
+    try:
+        response = requests.get(
+            f"http://{eos_host}:{eos_port}/v1/homeassistant/location", timeout=10
+        )
+        if response.status_code == 503:
+            return Error(
+                tr("Set up access in the Home Assistant step or enter coordinates manually.")
+            )
+        response.raise_for_status()
+        location = response.json()
+        if not isinstance(location, dict):
+            raise ValueError("Invalid location")
+        lat, lon = coordinates(location.get("latitude"), location.get("longitude"))
+    except (ValueError, TypeError, OverflowError, requests.RequestException):
+        return Error(
+            tr(
+                "Could not read the Home Assistant location. Try again or enter coordinates manually."
+            )
+        )
+
+    return Div(
+        P(tr("Latitude"), f" {lat}° · ", tr("Longitude"), f" {lon}°"),
+        Div(
+            _apply_location_button(lat, lon),
+            Button(
+                tr("Dismiss"),
+                type="button",
+                cls="px-4 py-2 rounded border",
+                hx_post=request_url_for(WIZARD_PATH),
+                hx_target="#wizard-ha-preview",
+                hx_vals=json.dumps({"action": "dismiss_homeassistant_location"}),
+            ),
+            cls="flex flex-wrap gap-2",
+        ),
+        cls="space-y-2 mt-2",
+    )
+
+
+def LocationSearch(locations: list[Location], status: Any, query: str = "") -> Card:
+    """Render the explicit place search and the selectable results."""
+    return Card(
+        P(tr("Search for a town or postal code. The search term is sent to Open-Meteo.")),
+        Form(
+            Label(tr("Town or postal code"), fr="wizard-location-query"),
+            Input(
+                id="wizard-location-query",
+                name="location_query",
+                value=query,
+                minlength="2",
+                maxlength="120",
+                required=True,
+            ),
+            Input(type="hidden", name="action", value="search_location"),
+            Button(tr("Search"), type="submit", cls="px-4 py-2 rounded border"),
+            # FastHTML can drop multipart fields when Ingress forwards a request without a length.
+            enctype="application/x-www-form-urlencoded",
+            hx_post=request_url_for(WIZARD_PATH),
+            hx_target="#page-content",
+            hx_swap="innerHTML",
+        ),
+        status,
+        *[
+            Div(
+                P(f"{place['name']} ({place['latitude']:.4f}, {place['longitude']:.4f})"),
+                _apply_location_button(place["latitude"], place["longitude"]),
+            )
+            for place in locations
+        ],
+        P(
+            tr("Location data: GeoNames via Open-Meteo (CC BY 4.0)."),
+            " ",
+            A(
+                "Open-Meteo",
+                href="https://open-meteo.com/",
+                target="_blank",
+                rel="noopener noreferrer",
+            ),
+            " · ",
+            A(
+                "GeoNames",
+                href="https://www.geonames.org/",
+                target="_blank",
+                rel="noopener noreferrer",
+            ),
+            " · ",
+            A(
+                "CC BY 4.0",
+                href="https://creativecommons.org/licenses/by/4.0/",
+                target="_blank",
+                rel="noopener noreferrer",
+            ),
+        ),
+        Div(
+            Button(
+                tr("Preview location from Home Assistant"),
+                type="button",
+                cls="px-4 py-2 rounded border",
+                hx_post=request_url_for(WIZARD_PATH),
+                hx_target="#wizard-ha-preview",
+                hx_disabled_elt="this",
+                hx_vals=json.dumps({"action": "preview_homeassistant_location"}),
+            ),
+            Div(id="wizard-ha-preview", aria_live="polite"),
+            cls="border-t pt-4 mt-4",
+        ),
+        header=H3(tr("Find location")),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -833,17 +1106,90 @@ def _todo_list(step: WizardStep, readiness: Optional[ConfigReadiness]) -> Any:
     Hints for optional settings follow; they do not make the step undone.
     """
     if readiness is None:
-        return Error("Can not read from EOS what is still to do.")
+        return Error(tr("Can not read from EOS what is still to do."))
     todo = step_todo(step, readiness)
     items: list[Any] = [
-        DivLAligned(UkIcon("triangle-alert", cls="shrink-0"), P(item)) for item in todo
+        DivLAligned(UkIcon("triangle-alert", cls="shrink-0"), P(translate_readiness(item)))
+        for item in todo
     ]
     if not todo:
-        items.append(DivLAligned(UkIcon("circle-check"), P("Nothing left to do in this step.")))
+        items.append(DivLAligned(UkIcon("circle-check"), P(tr("Nothing left to do in this step."))))
     items += [
-        DivLAligned(UkIcon("info", cls="shrink-0"), P(item)) for item in step_hints(step, readiness)
+        DivLAligned(UkIcon("info", cls="shrink-0"), P(translate_readiness(item)))
+        for item in step_hints(step, readiness)
     ]
     return Div(*items, cls="space-y-2")
+
+
+def PeakpowerHelper(config_details: dict[str, dict], status: Any = None) -> Card:
+    """Card that sets the peak power of a plane from its modules."""
+    planes = config_value(config_details, PV_PLANES) or []
+    if not planes:
+        return Card(
+            P(
+                tr(
+                    "Add a plane in pvforecast.planes first, then come back to calculate its peak power."
+                )
+            ),
+            header=H3(tr("Peak power from modules")),
+        )
+    options = [
+        Option(
+            f"{index + 1}: {plane.get('name') or tr('plane')}"
+            if isinstance(plane, dict)
+            else str(index + 1),
+            value=str(index),
+        )
+        for index, plane in enumerate(planes)
+    ]
+    return Card(
+        P(
+            tr(
+                "Enter the number of modules of a plane and the peak power of one module (Wp, on "
+                "the module label or data sheet). The wizard sets the peakpower of the plane."
+            )
+        ),
+        Form(
+            Input(value="peakpower_from_modules", type="hidden", name="action"),
+            Input(value=json.dumps(planes), type="hidden", name="shown"),
+            DivHStacked(
+                Select(
+                    *options,
+                    name="plane",
+                    id="wizard-peakpower-plane",
+                    cls="border rounded px-3 py-2",
+                ),
+                Input(
+                    type="number",
+                    name="modules",
+                    id="wizard-peakpower-modules",
+                    min="1",
+                    step="1",
+                    placeholder=tr("Modules"),
+                    required=True,
+                ),
+                Input(
+                    type="number",
+                    name="module_power",
+                    id="wizard-peakpower-module-power",
+                    min="1",
+                    step="any",
+                    placeholder=tr("Wp per module"),
+                    required=True,
+                ),
+                ConfigButton(tr("Set peakpower"), type="submit", id="wizard-peakpower-set"),
+                cls="gap-2",
+            ),
+            # FastHTML can drop multipart fields when Ingress forwards a request without a length.
+            enctype="application/x-www-form-urlencoded",
+            hx_post=request_url_for(WIZARD_PATH),
+            hx_target="#page-content",
+            hx_swap="innerHTML",
+        ),
+        status,
+        header=H3(tr("Peak power from modules")),
+        cls="space-y-2",
+    )
 
 
 def WizardSteps(current: WizardStep, readiness: Optional[ConfigReadiness]) -> Card:
@@ -860,7 +1206,9 @@ def WizardSteps(current: WizardStep, readiness: Optional[ConfigReadiness]) -> Ca
         badges.append(
             Div(
                 Badge(
-                    icon, f"{number + 1}. {step.title}", "accent" if step is current else "muted"
+                    icon,
+                    f"{number + 1}. {tr(step.title)}",
+                    "accent" if step is current else "muted",
                 ),
                 hx_get=request_url_for(WIZARD_PATH),
                 hx_target="#page-content",
@@ -873,13 +1221,22 @@ def WizardSteps(current: WizardStep, readiness: Optional[ConfigReadiness]) -> Ca
     return Card(
         Div(*badges, cls="flex flex-wrap gap-2"),
         DivHStacked(
-            _step_button("Back", WIZARD_STEPS[index - 1], id="wizard-back") if index > 0 else None,
-            _step_button("Next", WIZARD_STEPS[index + 1], id="wizard-next")
+            _step_button(tr("Back"), WIZARD_STEPS[index - 1], id="wizard-back")
+            if index > 0
+            else None,
+            _step_button(tr("Next"), WIZARD_STEPS[index + 1], id="wizard-next")
             if index + 1 < len(WIZARD_STEPS)
             else None,
             cls="gap-2 mt-4",
         ),
-        header=H3(f"Step {index + 1} of {len(WIZARD_STEPS)}: {current.title}"),
+        header=H3(
+            tr(
+                "Step {step} of {total}: {title}",
+                step=index + 1,
+                total=len(WIZARD_STEPS),
+                title=tr(current.title),
+            )
+        ),
     )
 
 
@@ -895,19 +1252,37 @@ def Wizard(
         eos_port (Union[str, int]): The port of the EOS server.
         data (Optional[dict], optional): Request data: the step to show in ``wizard_step`` and
             optionally an ``action`` (``update`` a configuration value, ``add_entry`` or
-            ``delete_entry`` of a group, ``save_to_file``).
+            ``delete_entry`` of a group, ``save_to_file``,
+            ``peakpower_from_modules``).
 
     Returns:
         Div: The wizard page showing one step.
     """
     data = data or {}
+    language = data.get("wizard_language", LANGUAGE.get())
+    token = LANGUAGE.set(language if language in LANGUAGES else "en")
+    try:
+        return _wizard(eos_host, eos_port, data)
+    finally:
+        LANGUAGE.reset(token)
+
+
+def _wizard(eos_host: str, eos_port: Union[str, int], data: dict) -> Div:
+    """Render a wizard with its request-local language selected."""
     step = wizard_step(data.get("wizard_step"))
 
     # The lazily loaded options of some configuration cards are fetched from the EOS server
     remember_eos_server(eos_host, eos_port)
 
     save_status = None
+    peakpower_status = None
     action = data.get("action")
+    # Only replace the preview so a lookup cannot overwrite unfinished manual edits.
+    if step.id == "location":
+        if action == "preview_homeassistant_location":
+            return _homeassistant_location_preview(eos_host, eos_port)
+        if action == "dismiss_homeassistant_location":
+            return Div()
     try:
         if action == "update":
             config_update(eos_host, eos_port, data)
@@ -915,6 +1290,12 @@ def Wizard(
             config_entry_change(eos_host, eos_port, data)
         elif action == "save_to_file":
             save_status = save_config(eos_host, eos_port)
+        elif action == "peakpower_from_modules":
+            peakpower_status = set_peakpower_from_modules(eos_host, eos_port, data)
+
+        locations, location_status = (
+            location_search(data, eos_host, eos_port) if step.id == "location" else ([], None)
+        )
 
         # (Re-)read the configuration to show the actual state
         config = get_config(eos_host, eos_port)
@@ -925,7 +1306,9 @@ def Wizard(
         # The navigation stays, so the user can go on once EOS answers again
         return Div(
             WizardSteps(step, None),
-            Error(f"Can not read the configuration from '{eos_host}': {e}"),
+            Error(
+                tr("Can not read the configuration from '{eos_host}': {e}", eos_host=eos_host, e=e)
+            ),
             hx_vals=json.dumps({"wizard_step": step.id}),
             id="wizard",
             cls="space-y-4",
@@ -935,36 +1318,44 @@ def Wizard(
 
     content: list[Any] = [
         WizardSteps(step, readiness),
-        Card(Markdown(step.intro)),
+        Card(Markdown(tr(step.intro))),
     ]
     if step.example:
-        content.append(Card(Markdown(step.example), header=H3("Example")))
+        content.append(Card(Markdown(tr(step.example)), header=H3(tr("Example"))))
 
+    if step.id == "location":
+        content.append(
+            LocationSearch(locations, location_status, str(data.get("location_query", "")))
+        )
     if step.checked:
-        content.append(Card(_todo_list(step, readiness), header=H3("Status")))
+        content.append(Card(_todo_list(step, readiness), header=H3(tr("Status"))))
 
     for name in step_config_names(step, config_details):
         card = config_card(config_details[name], config_details)
         if card is not None:
             content.append(card)
+        if name == PV_PLANES and "peakpower" in PLANE_REQUIREMENTS.get(
+            config_value(config_details, "pvforecast.provider"), ("peakpower",)
+        ):
+            content.append(PeakpowerHelper(config_details, peakpower_status))
 
     if step is WIZARD_STEPS[-1]:
         summary = [
             Div(
-                P(f"{WIZARD_STEPS.index(other) + 1}. {other.title}", cls="font-bold"),
+                P(f"{WIZARD_STEPS.index(other) + 1}. {tr(other.title)}", cls="font-bold"),
                 _todo_list(other, readiness),
                 cls="space-y-2",
             )
             for other in WIZARD_STEPS
             if other.checked
         ]
-        content.append(Card(*summary, header=H3("Status"), cls="space-y-4"))
+        content.append(Card(*summary, header=H3(tr("Status")), cls="space-y-4"))
         content.append(
             Card(
                 DivHStacked(
                     Div(
                         ConfigButton(
-                            "Save configuration",
+                            tr("Save configuration"),
                             hx_post=request_url_for(WIZARD_PATH),
                             hx_target="#page-content",
                             hx_swap="innerHTML",
@@ -982,7 +1373,11 @@ def Wizard(
     # hx-vals is inherited: all requests from within the wizard carry the current step
     return Div(
         *content,
-        hx_vals=json.dumps({"wizard_step": step.id}),
+        hx_vals=json.dumps({"wizard_step": step.id, "wizard_language": LANGUAGE.get()}),
         id="wizard",
+        lang=LANGUAGE.get(),
+        data_copy_label=tr("Copy"),
+        data_copied_label=tr("Copied!"),
+        data_copy_alert=tr("Copied to clipboard"),
         cls="space-y-4",
     )

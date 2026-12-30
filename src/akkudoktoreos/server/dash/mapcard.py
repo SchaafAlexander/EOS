@@ -61,13 +61,17 @@ from akkudoktoreos.server.dash.carditems import (
     required_field_inputs,
 )
 from akkudoktoreos.server.dash.components import (
+    HTMX_INCLUDE,
     ConfigButton,
     ConfigCard,
     JsonView,
     UpdateError,
+    config_element_id,
+    current_value_input,
 )
 from akkudoktoreos.server.dash.context import request_url_for
 from akkudoktoreos.server.dash.markdown import Markdown
+from akkudoktoreos.server.dash.translation import translate as tr
 from akkudoktoreos.server.dash.uihints import (
     UiHint,
     hint_for_indexed_field,
@@ -115,6 +119,9 @@ def _add_control(
         the "Add entry" button.
     """
     new_entry_defaults, required_missing = item_model_defaults(item_model)
+    if config_name == "devices.electric_vehicles":
+        # A vehicle has its own default, and a profile that is sent counts as chosen.
+        new_entry_defaults.pop("battery_profile", None)
 
     id_prefix = f"{config_id}-new-entry"
     inputs, js_pairs = required_field_inputs(item_model, required_missing, id_prefix)
@@ -135,7 +142,7 @@ def _add_control(
     return Form(
         Grid(
             Input(
-                placeholder="Entry name / key",
+                placeholder=tr("Entry name / key"),
                 name=f"{config_id}_new_key",
                 id=f"{config_id}-new-key",
                 required=True,
@@ -147,12 +154,13 @@ def _add_control(
         ),
         ConfigButton(
             UkIcon("plus"),
-            " Add entry",
+            tr(" Add entry"),
             hx_put=request_url_for("/eosdash/configuration"),
             hx_target="#page-content",
             hx_swap="innerHTML",
+            hx_include=HTMX_INCLUDE,
             hx_vals=(
-                f'js:{{ action: "add_entry", key: "{config_name}", '
+                f'js:{{ action: "add_entry", key: {json.dumps(config_name)}, '
                 f"entry_key: {key_expr}, entry: {build_entry_expr} }}"
             ),
             cls="mt-2",
@@ -185,12 +193,13 @@ def _delete_control(config_name: str, key: str) -> Details:
         Div(
             ConfigButton(
                 UkIcon("trash-2"),
-                " Confirm delete",
+                tr(" Confirm delete"),
                 hx_put=request_url_for("/eosdash/configuration"),
                 hx_target="#page-content",
                 hx_swap="innerHTML",
+                hx_include=HTMX_INCLUDE,
                 hx_vals=(
-                    f'js:{{ action: "delete_entry", key: "{config_name}", '
+                    f'js:{{ action: "delete_entry", key: {json.dumps(config_name)}, '
                     f"entry_key: {entry_key_json} }}"
                 ),
                 cls="px-3 py-1 text-sm bg-destructive text-destructive-foreground hover:bg-destructive/90",
@@ -307,7 +316,10 @@ def _outer_card(
                             UkIcon(icon="play"),
                             P(config_name),
                             P(
-                                f"{num_entries} entr{'ies' if num_entries != 1 else 'y'}",
+                                tr(
+                                    "{count} entries" if num_entries != 1 else "{count} entry",
+                                    count=num_entries,
+                                ),
                                 cls="ml-2 text-xs text-muted-foreground",
                             ),
                         ),
@@ -322,28 +334,30 @@ def _outer_card(
             Grid(
                 Div(
                     DivHStacked(*[Kbd(s) for s in scope]) if scope else None,
-                    Markdown(description),
+                    Markdown(tr(description)),
                 ),
                 P(config_type),
             ),
             # Default value row
             Grid(
-                DivRAligned(P("default")),
+                DivRAligned(P(tr("default"))),
                 P(default),
             )
             if read_only == "rw"
             else None,
             # Raw JSON fallback update form
             Grid(
-                DivRAligned(P("update")),
+                DivRAligned(P(tr("update"))),
                 Grid(
                     Form(
                         Input(value="update", type="hidden", id="action"),
                         Input(value=config_name, type="hidden", id="key"),
+                        current_value_input(value),
                         Input(value=items_update_value, type="text", id="value"),
                         hx_put=request_url_for("/eosdash/configuration"),
                         hx_target="#page-content",
                         hx_swap="innerHTML",
+                        hx_include=HTMX_INCLUDE,
                     ),
                 ),
             )
@@ -351,7 +365,7 @@ def _outer_card(
             else None,
             # Last update error
             Grid(
-                DivRAligned(P("update error")),
+                DivRAligned(P(tr("update error"))),
                 UpdateError(items_update_error),
             )
             if items_update_error
@@ -454,7 +468,7 @@ def ConfigMapCard(
     value = config["value"]
     default = config["default"]
     description = config["description"]
-    config_id = config_name.lower().replace(".", "-")
+    config_id = config_element_id(config_name)
 
     item_model = resolve_item_model(hint)
     if item_model is None:

@@ -8,14 +8,16 @@ The measurements can be added programmatically or imported from a file or JSON s
 
 import asyncio
 import json
+import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
 import numpy as np
+import pandas as pd
 from loguru import logger
 from numpydantic import NDArray, Shape
 from pydantic import Field, computed_field, model_validator
@@ -119,6 +121,38 @@ class MeasurementChannelSettings(SettingsBaseModel):
         elif self.interval_seconds is not None or self.timestamp_reference is not None:
             raise ValueError("Interval metadata is only applicable to interval_energy channels.")
         return self
+
+
+# Longest gap [s] over which the reading of a heat-source power sensor without its own
+# `channels` entry holds; see `sensor_channel`.
+SENSOR_POWER_MAX_GAP_SECONDS = 600
+
+
+def sensor_channel(
+    quantity: Literal["temperature", "presence", "power"],
+) -> MeasurementChannelSettings:
+    """Return the channel of a heat-source or thermal-zone sensor without own channel entry.
+
+    The setting that names the sensor says what it measures: temperatures are in degC,
+    presence is 0 or 1, and powers are in W. A power reading holds until the next one, for
+    at most `SENSOR_POWER_MAX_GAP_SECONDS`.
+
+    Args:
+        quantity: What the sensor measures.
+
+    Returns:
+        The channel of the sensor.
+    """
+    if quantity == "power":
+        return MeasurementChannelSettings(
+            quantity="power",
+            unit="W",
+            integration_method="hold",
+            max_gap_seconds=SENSOR_POWER_MAX_GAP_SECONDS,
+        )
+    if quantity == "presence":
+        return MeasurementChannelSettings(quantity="presence", unit="1")
+    return MeasurementChannelSettings(quantity="temperature", unit="degC")
 
 
 class MeasurementCommonSettings(SettingsBaseModel):
@@ -233,6 +267,18 @@ class MeasurementCommonSettings(SettingsBaseModel):
         return sorted(set(key_list))
 
 
+def _is_infinite(value: Any) -> bool:
+    return isinstance(value, (float, np.floating)) and math.isinf(value)
+
+
+def _text_to_number(text: str | float) -> Optional[float]:
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
 class MeasurementDataRecord(DataRecord):
     """Represents a measurement data record containing various measurements at a specific datetime."""
 
@@ -258,6 +304,17 @@ class MeasurementDataRecord(DataRecord):
         if key not in type(self).model_fields:
             self.sample_quality.pop(key, None)
 
+    def has_sample(self, key: str) -> bool:
+        """Tell if the record holds a sample of the channel.
+
+        A series removes a reading by setting it to NaN. An explicit null sample has a quality.
+        """
+        if key not in self.configured_data:
+            return False
+        value = self.configured_data[key]
+        removed = isinstance(value, float) and math.isnan(value)
+        return not removed or key in self.sample_quality
+
     def set_sample(self, key: str, value: Any, quality: SampleQuality) -> None:
         """Set a channel value together with the quality of this reading.
 
@@ -276,14 +333,16 @@ class MeasurementDataRecord(DataRecord):
     @classmethod
     def configured_data_keys(cls) -> Optional[list[str]]:
         """Return the keys for the configured field like data."""
-        keys = cls.config.measurement.keys
+        keys = list(cls.config.measurement.keys)
         # Add measurment keys that are needed/ handled by the resource/ device simulations.
-        if cls.config.devices.measurement_keys:
-            keys.extend(cls.config.devices.measurement_keys)
+        device_keys = cls.config.devices.measurement_keys
+        if device_keys:
+            keys.extend(device_keys)
         # The zones of the thermal planning read their sensors from the measurements too.
         if cls.config.thermal is not None:
             keys.extend(cls.config.thermal.measurement_keys)
-        return keys
+        # A sensor that also has a `channels` entry, or is used twice, is one key.
+        return list(dict.fromkeys(keys))
 
 
 class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataRecord]):
@@ -333,6 +392,19 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
     def _clear_warning(self, topic: str) -> None:
         """Forget a condition, so it is warned about again when it comes back."""
         self._reported_warnings.discard(topic)
+
+    def _report_ignored_import_keys(self, keys: list[str]) -> None:
+        """Warn once about each key that is not configured, e.g. a misspelled one."""
+        # A key prefix leaves out configured keys, too.
+        unknown = [key for key in keys if key not in self.record_keys_writable]
+        if not unknown:
+            return
+        allowed = sorted(key for key in self.record_keys_writable if key != "date_time")
+        for key in unknown:
+            self._warn_once(
+                f"unknown-key:{key}",
+                f"Measurement {key!r} ignored, the key is not configured. Allowed keys: {allowed}.",
+            )
 
     def report_conversion_failure(self, consumer: str, message: str) -> None:
         """Log a failed meter energy conversion of ``consumer`` once per failure streak.
@@ -390,6 +462,76 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
         # Return ceiling of division to include partial intervals
         return int(np.ceil(diff_seconds / interval_seconds))
 
+    def _convert_text(
+        self, values_by_key: Mapping[str, Sequence[Any] | np.ndarray]
+    ) -> dict[str, Sequence[Any] | np.ndarray]:
+        """Convert numbers sent as text. Other text becomes None, so the other values are kept.
+
+        An infinite number is no usable value either, and handled like the text "inf".
+
+        Raises:
+            ValueError: If there is text and not a single usable value.
+        """
+        converted: dict[str, Sequence[Any] | np.ndarray] = {}
+        ignored: dict[str, str] = {}
+        for key, values in values_by_key.items():
+            converted[key] = values
+            texts = {value for value in values if isinstance(value, str) or _is_infinite(value)}
+            if texts:
+                numbers = {text: _text_to_number(text) for text in texts}
+                converted[key] = [
+                    numbers[value] if isinstance(value, str) or _is_infinite(value) else value
+                    for value in values
+                ]
+                invalid = sorted(str(text) for text, number in numbers.items() if number is None)
+                if invalid:
+                    ignored[key] = invalid[0][:50]
+
+        if ignored and all(pd.isna(value) for values in converted.values() for value in values):
+            raise ValueError(f"No usable measurement value, text is no number: {ignored}")
+        for key in converted:
+            topic = f"text-value:{key}"
+            if key in ignored:
+                self._warn_once(topic, f"Measurement '{key}': ignored text {ignored[key]!r}.")
+            else:
+                self._clear_warning(topic)
+        return converted
+
+    async def _update_value(self, date: DateTime, *args: Any, **kwargs: Any) -> None:
+        """Update values, see `DataSequence._update_value`. An infinite number is refused."""
+        values: dict[str, Any] = {}
+        if len(args) == 1 and isinstance(args[0], dict):
+            values |= args[0]
+        elif len(args) == 2:
+            values[args[0]] = args[1]
+        # A keyword argument replaces the same key of the other arguments, also when stored.
+        values |= kwargs
+        for key, value in values.items():
+            if _is_infinite(value):
+                raise ValueError(f"Measurement '{key}': {value} is not a finite number.")
+        await super()._update_value(date, *args, **kwargs)
+
+    async def _key_from_series(self, key: str, series: pd.Series) -> None:
+        """Store a series, see `DataSequence._key_from_series`. Text is no value."""
+        values = series.tolist()
+        numbers = self._convert_text({key: values})[key]
+        if numbers is not values:
+            keep = [number is not None or value is None for number, value in zip(numbers, values)]
+            kept = pd.Series(numbers, index=series.index, dtype=object)[keep]
+            series = pd.Series(kept.to_numpy(dtype=float, na_value=np.nan), index=kept.index)
+        await super()._key_from_series(key, series)
+
+    async def _store_import_values(
+        self,
+        value_datetimes: list[DateTime],
+        import_values: Mapping[str, Sequence[Any] | np.ndarray],
+        interval: Duration,
+    ) -> None:
+        """Store imported values, see `DataImportMixin._store_import_values`. Text is no value."""
+        await super()._store_import_values(
+            value_datetimes, self._convert_text(import_values), interval
+        )
+
     async def import_samples(self, samples: list[MeasurementSample]) -> None:
         """Validate the whole batch before replacing samples; omitted keys stay untouched."""
         validated = [MeasurementSample.model_validate(sample.model_dump()) for sample in samples]
@@ -438,7 +580,7 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
             DatabaseTimestamp.from_datetime(to_datetime(start)),
             DatabaseTimestamp.from_datetime(to_datetime(end)),
         ):
-            if key in record.configured_data and record.date_time is not None:
+            if record.has_sample(key) and record.date_time is not None:
                 if len(result) >= max_samples:
                     raise ValueError(f"More than {max_samples} samples; request a shorter range.")
                 result.append(
@@ -468,7 +610,21 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
             await self.db_mark_dirty_record(stored)
 
     def measurement_channel(self, key: str) -> MeasurementChannelSettings:
-        """Resolve any typed raw channel, preserving legacy kWh meter semantics."""
+        """Resolve the typed raw channel of a measurement key.
+
+        A `channels` entry comes first. A legacy `*_emr_keys` meter is a cumulative kWh
+        meter. A sensor of a heat source or thermal zone gets the channel of what its
+        setting measures (see `sensor_channel`).
+
+        Args:
+            key: Measurement key.
+
+        Returns:
+            The channel of the key.
+
+        Raises:
+            ValueError: If none of these defines the key.
+        """
         channel = self.config.measurement.channels.get(key)
         if channel is not None:
             return channel
@@ -479,6 +635,14 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
                     unit="kWh",
                     max_gap_seconds=self.config.measurement.emr_max_gap_seconds,
                 )
+        if self.config.thermal is not None:
+            zone_quantity = self.config.thermal.measurement_quantities.get(key)
+            if zone_quantity is not None:
+                return sensor_channel(zone_quantity)
+        for source in (self.config.devices.heat_sources or {}).values():
+            source_quantity = source.measurement_quantities.get(key)
+            if source_quantity is not None:
+                return sensor_channel(source_quantity)
         raise ValueError(f"No measurement channel definition for {key!r}.")
 
     def _energy_channel(self, key: str) -> MeasurementChannelSettings:
@@ -488,19 +652,46 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
         return channel
 
     def _energy_bounds(
-        self, start: datetime, end: datetime
+        self,
+        start: datetime,
+        end: datetime,
+        channels: Iterable[MeasurementChannelSettings] = (),
     ) -> tuple[DatabaseTimestamp, DatabaseTimestamp]:
-        """Store bounds including the configured context, at database precision."""
+        """Store bounds including the configured context, at database precision.
+
+        With ``channels``, the bounds also hold every overlap partner of an interval
+        energy reading that touches the period. Such a reading's source interval of
+        duration ``d`` intersects [start, end), and its partners start less than ``d``
+        before or after it: referenced to the interval start they lie in
+        (start - 2d, end + d), referenced to the end in (start - d, end + 2d). The
+        configured context is kept where it reaches further.
+
+        Args:
+            start: Start of the period.
+            end: End of the period.
+            channels: Channels whose overlaps are to be detected.
+
+        Returns:
+            Start and exclusive end of the store read.
+        """
         if any(dt.tzinfo is None or dt.utcoffset() is None for dt in (start, end)):
             raise ValueError("Explicit timezone required.")
         left = to_datetime(start, in_timezone="UTC")
         right = to_datetime(end, in_timezone="UTC")
         if compare_datetimes(right, left).le:
             raise ValueError("Energy queries require a positive range.")
-        context = self.config.measurement.energy_context_seconds
+        before = after = self.config.measurement.energy_context_seconds
+        for channel in channels:
+            duration = channel.interval_seconds
+            if channel.quantity != "interval_energy" or duration is None:
+                continue
+            reach = (2 * duration, duration)
+            if channel.timestamp_reference == "end":
+                reach = reach[::-1]
+            before, after = max(before, reach[0]), max(after, reach[1])
         return (
-            DatabaseTimestamp.from_datetime(left.subtract(seconds=context)),
-            DatabaseTimestamp.from_datetime(right.add(seconds=context, microseconds=1)),
+            DatabaseTimestamp.from_datetime(left.subtract(seconds=before)),
+            DatabaseTimestamp.from_datetime(right.add(seconds=after, microseconds=1)),
         )
 
     async def cumulative_meter_intervals(
@@ -542,7 +733,7 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
                 continue
             stamp = record.date_time.timestamp()
             for key in channels:
-                if key in record.configured_data:
+                if record.has_sample(key):
                     points[key].append((stamp, record.configured_data[key]))
                 if key in record.sample_quality:
                     quality[key][stamp] = record.sample_quality[key]
@@ -590,6 +781,14 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
     ) -> Callable[[str, datetime, datetime, int], list[EnergyInterval]]:
         """Load a window once, including configured boundary context.
 
+        Interval energy readings whose source intervals overlap are classified once
+        per channel, before any slicing, and excluded from the conversion with the
+        flag ``overlapping_samples``. To find the partner of a reading at the edge,
+        the store is read beyond the configured context where needed
+        (`_energy_bounds`); readings outside the context only serve this
+        classification and contribute no energy or coverage. Each channel with an
+        overlap that touches the window is warned about once per call.
+
         The query limits that protect the API are checked by the public wrappers
         (`_check_energy_query`), not here.
 
@@ -601,16 +800,38 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
         Returns:
             Converter from a channel and a sub-window to energy intervals.
         """
-        from akkudoktoreos.measurement.energy import energy_intervals
+        from akkudoktoreos.measurement.energy import (
+            energy_intervals,
+            overlapping_readings,
+        )
 
         bounds = self._energy_bounds(start, end)
         channels = {key: self._energy_channel(key) for key in keys}
-        records = [record async for record in self.db_iterate_records(*bounds)]
+        loaded: list[tuple[DateTime, MeasurementDataRecord]] = [
+            (record.date_time, record)
+            async for record in self.db_iterate_records(
+                *self._energy_bounds(start, end, channels.values())
+            )
+            if record.date_time is not None
+        ]
+        # Readings outside the configured context only serve the overlap detection.
+        records = [
+            record
+            for stamp, record in loaded
+            if bounds[0] <= DatabaseTimestamp.from_datetime(stamp) < bounds[1]
+        ]
+        overlapping = {
+            key: overlapping_readings(
+                [stamp.timestamp() for stamp, record in loaded if record.has_sample(key)],
+                channel,
+            )
+            for key, channel in channels.items()
+        }
         samples = {
             key: [
                 (record.date_time, record.configured_data[key])
                 for record in records
-                if key in record.configured_data and record.date_time is not None
+                if record.has_sample(key) and record.date_time is not None
             ]
             for key in keys
         }
@@ -624,13 +845,9 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
         }
         timestamps = {key: [dt.timestamp() for dt, _ in values] for key, values in samples.items()}
         for key, channel in channels.items():
-            duration = channel.interval_seconds
-            if (
-                channel.quantity == "interval_energy"
-                and duration is not None
-                and any(b - a < duration for a, b in zip(timestamps[key], timestamps[key][1:]))
-            ):
-                raise ValueError(f"Overlapping source energy intervals for {key!r}.")
+            self._warn_overlapping_readings(
+                key, channel, sorted(overlapping[key].intersection(timestamps[key])), start, end
+            )
 
         def convert(
             key: str, left: datetime, right: datetime, interval_seconds: int
@@ -638,10 +855,49 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
             lo = max(0, bisect_left(timestamps[key], left.timestamp()) - 1)
             hi = bisect_right(timestamps[key], right.timestamp()) + 1
             return energy_intervals(
-                samples[key][lo:hi], channels[key], left, right, interval_seconds, quality[key]
+                samples[key][lo:hi],
+                channels[key],
+                left,
+                right,
+                interval_seconds,
+                quality[key],
+                overlapping[key],
             )
 
         return convert
+
+    @staticmethod
+    def _warn_overlapping_readings(
+        key: str,
+        channel: MeasurementChannelSettings,
+        overlapping: list[float],
+        start: datetime,
+        end: datetime,
+    ) -> None:
+        """Warn about excluded overlapping readings whose source intervals touch the window.
+
+        Args:
+            key: Channel key.
+            channel: Channel of the readings.
+            overlapping: Times of the excluded readings [epoch seconds], sorted.
+            start: Start of the window.
+            end: End of the window.
+        """
+        duration = channel.interval_seconds
+        if not overlapping or duration is None:
+            return
+        offset = 0 if channel.timestamp_reference == "start" else duration
+        left, right = start.timestamp(), end.timestamp()
+        touching = [t for t in overlapping if t - offset < right and t - offset + duration > left]
+        if not touching:
+            return
+        first = to_datetime(touching[0] - offset, in_timezone="UTC")
+        last = to_datetime(touching[-1] - offset + duration, in_timezone="UTC")
+        readings = "1 reading" if len(touching) == 1 else f"{len(touching)} readings"
+        logger.warning(
+            f"Overlapping source energy intervals for {key!r}: {readings} between {first} "
+            f"and {last} excluded; the affected intervals are flagged 'overlapping_samples'."
+        )
 
     @staticmethod
     def _check_energy_query(start: datetime, end: datetime, interval_seconds: int) -> None:
@@ -983,7 +1239,7 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
                 to_datetime(request.end) + timedelta(seconds=context, microseconds=1)
             ),
         ):
-            if record.date_time is not None and settings.power_key in record.configured_data:
+            if record.date_time is not None and record.has_sample(settings.power_key):
                 samples.append(
                     (
                         record.date_time,
@@ -1106,9 +1362,12 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
         Used when removing old records from database to free space.
 
         Returns:
-            Datetime or None.
+            Datetime or None if `measurement.historic_hours` sets no limit.
         """
-        return to_datetime().subtract(hours=self.config.measurement.historic_hours)
+        historic_hours = self.config.measurement.historic_hours
+        if historic_hours is None:
+            return None
+        return to_datetime().subtract(hours=historic_hours)
 
     async def save(self) -> bool:
         """Save the measurements to persistent storage.
@@ -1167,6 +1426,9 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
     async def load(self) -> bool:
         """Load measurements from persistent storage.
 
+        A measurement file that cannot be read is kept under another name, as the next save
+        replaces the file.
+
         Returns:
             True in case the measurements were loaded, False otherwise.
         """
@@ -1189,7 +1451,15 @@ class Measurement(SingletonMixin, DataImportMixin, DataSequence[MeasurementDataR
                 ]
                 for record in records:
                     await self.insert_by_datetime(record)
-            except Exception as e:
-                logger.exception("Cannot load measurements")
+            except Exception:
+                invalid_path = measurement_file_path.with_name(
+                    f"{measurement_file_path.name}.invalid-"
+                    f"{to_datetime(as_string='YYYYMMDDTHHmmss', in_timezone='UTC')}"
+                )
+                logger.exception(f"Cannot load measurements, keeping the file as '{invalid_path}'")
+                try:
+                    measurement_file_path.replace(invalid_path)
+                except OSError:
+                    logger.exception(f"Cannot rename '{measurement_file_path}'")
                 return False
         return True

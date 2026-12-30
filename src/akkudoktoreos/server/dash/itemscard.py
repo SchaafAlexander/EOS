@@ -51,13 +51,17 @@ from akkudoktoreos.server.dash.carditems import (
     required_field_inputs,
 )
 from akkudoktoreos.server.dash.components import (
+    HTMX_INCLUDE,
     ConfigButton,
     ConfigCard,
     JsonView,
     UpdateError,
+    config_element_id,
+    current_value_input,
 )
 from akkudoktoreos.server.dash.context import request_url_for
 from akkudoktoreos.server.dash.markdown import Markdown
+from akkudoktoreos.server.dash.translation import translate as tr
 from akkudoktoreos.server.dash.uihints import (
     UiHint,
     hint_for_indexed_field,
@@ -97,15 +101,16 @@ def _add_control(
         entry_json = json.dumps(json.dumps(new_item_defaults))
         return ConfigButton(
             UkIcon("plus"),
-            " Add item",
+            tr(" Add item"),
             hx_put=request_url_for("/eosdash/configuration"),
             hx_target="#page-content",
             hx_swap="innerHTML",
-            hx_vals=f'js:{{ action: "add_entry", key: "{config_name}", entry: {entry_json} }}',
+            hx_include=HTMX_INCLUDE,
+            hx_vals=f'js:{{ action: "add_entry", key: {json.dumps(config_name)}, entry: {entry_json} }}',
             cls="ml-4 px-3 py-1 text-sm",
         )
 
-    id_prefix = f"new-item-{config_name}"
+    id_prefix = f"new-item-{config_element_id(config_name)}"
     inputs, js_pairs = required_field_inputs(item_model, required_missing, id_prefix)
 
     defaults_json = json.dumps(new_item_defaults)
@@ -120,17 +125,18 @@ def _add_control(
     return Details(
         Summary(
             UkIcon("plus"),
-            " Add item",
+            tr(" Add item"),
             cls="list-none cursor-pointer inline-flex items-center gap-1 ml-4",
         ),
         Form(
             *inputs,
             ConfigButton(
-                "Create",
+                tr("Create"),
                 hx_put=request_url_for("/eosdash/configuration"),
                 hx_target="#page-content",
                 hx_swap="innerHTML",
-                hx_vals=f'js:{{ action: "add_entry", key: "{config_name}", entry: {build_entry_expr} }}',
+                hx_include=HTMX_INCLUDE,
+                hx_vals=f'js:{{ action: "add_entry", key: {json.dumps(config_name)}, entry: {build_entry_expr} }}',
                 cls="mt-2 px-3 py-1 text-sm",
             ),
             cls="absolute z-10 mt-1 p-3 rounded-md border bg-background shadow-md space-y-2",
@@ -166,12 +172,13 @@ def _delete_control(config_name: str, items_list: list, index: int) -> Details:
         Div(
             ConfigButton(
                 UkIcon("trash-2"),
-                " Confirm delete",
+                tr(" Confirm delete"),
                 hx_put=request_url_for("/eosdash/configuration"),
                 hx_target="#page-content",
                 hx_swap="innerHTML",
+                hx_include=HTMX_INCLUDE,
                 hx_vals=(
-                    f'js:{{ action: "delete_entry", key: "{config_name}", '
+                    f'js:{{ action: "delete_entry", key: {json.dumps(config_name)}, '
                     f'entry_key: "{index}", entry: {entry_json} }}'
                 ),
                 cls="px-3 py-1 text-sm bg-destructive text-destructive-foreground hover:bg-destructive/90",
@@ -292,7 +299,10 @@ def _outer_card(
                             UkIcon(icon="play"),
                             P(config_name),
                             P(
-                                f"{num_items} item{'s' if num_items != 1 else ''}",
+                                tr(
+                                    "{count} items" if num_items != 1 else "{count} item",
+                                    count=num_items,
+                                ),
                                 cls="ml-2 text-xs text-muted-foreground",
                             ),
                             add_button,
@@ -306,28 +316,30 @@ def _outer_card(
             Grid(
                 Div(
                     DivHStacked(*[Kbd(s) for s in scope]) if scope else None,
-                    Markdown(description),
+                    Markdown(tr(description)),
                 ),
                 P(config_type),
             ),
             # Default value row
             Grid(
-                DivRAligned(P("default")),
+                DivRAligned(P(tr("default"))),
                 P(default),
             )
             if read_only == "rw"
             else None,
             # Raw JSON fallback update form
             Grid(
-                DivRAligned(P("update")),
+                DivRAligned(P(tr("update"))),
                 Grid(
                     Form(
                         Input(value="update", type="hidden", id="action"),
                         Input(value=config_name, type="hidden", id="key"),
+                        current_value_input(value),
                         Input(value=items_update_value, type="text", id="value"),
                         hx_put=request_url_for("/eosdash/configuration"),
                         hx_target="#page-content",
                         hx_swap="innerHTML",
+                        hx_include=HTMX_INCLUDE,
                     ),
                 ),
             )
@@ -335,7 +347,7 @@ def _outer_card(
             else None,
             # Last update error
             Grid(
-                DivRAligned(P("update error")),
+                DivRAligned(P(tr("update error"))),
                 UpdateError(items_update_error),
             )
             if items_update_error

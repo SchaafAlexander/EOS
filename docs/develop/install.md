@@ -23,12 +23,26 @@ release see the [Revert Guideline](revert-page).
 
 Before installing, ensure you have the following:
 
+### CPU requirements on amd64/x86-64 (M1-M5)
+
+On amd64/x86-64 the NumPy version of EOS needs a CPU with **x86-64-v2**; in a virtual machine
+the virtual CPU model must expose it. ARM64 is not affected. See
+[NumPy X86_V2 startup error](#numpy-x86_v2-startup-error).
+
 ### For Source / Release Installation (M1/M2)
 
-- Python 3.11+
+- Python 3.13.5 or later. Debian 13's system Python meets this requirement. To install the latest
+  Python 3.13 release with uv, run `uv python install 3.13`.
 - uv (recommended)
 - Git (only for source)
 - Tar/Zip (for release package)
+
+To use Debian's system Python with the uv commands below, run
+`export UV_PYTHON=/usr/bin/python3` in the same shell before installing or starting EOS. The export
+only lasts for that shell. If you start EOS with `uv run` from a new shell, a service, or a
+scheduled job, set `UV_PYTHON` there as well, for example `Environment=UV_PYTHON=/usr/bin/python3`
+in the systemd service unit. A service that starts the virtual environment's Python directly, for
+example `ExecStart=/path/to/EOS/.venv/bin/python -m akkudoktoreos.server.eos`, does not need it.
 
 ### For Docker Installation (M3/M4)
 
@@ -148,13 +162,14 @@ stage of the installation provide appropriate IP addresses on startup.
 
      .. code-block:: powershell
 
-        uv run python -m akkudoktoreos.server.eos --host 0.0.0.0 --eosdash-host 0.0.0.0
+        $env:EOS_SERVER__EOSDASH_HOST = "0.0.0.0"
+        uv run python -m akkudoktoreos.server.eos --host 0.0.0.0
 
   .. tab:: Linux
 
      .. code-block:: bash
 
-        uv run python -m akkudoktoreos.server.eos --host 0.0.0.0 --eosdash-host 0.0.0.0
+        EOS_SERVER__EOSDASH_HOST=0.0.0.0 uv run python -m akkudoktoreos.server.eos --host 0.0.0.0
 
 ```
 <!-- pyml enable line-length -->
@@ -200,14 +215,28 @@ This method is recommended for easy deployment and containerized environments.
 ### 1) Pull the Docker Image (M3)
 
 ```bash
-docker pull akkudoktor/eos:latest
+docker pull akkudoktor/eos:0.4.2
 ```
 
-For a specific version:
+`main` follows the `main` branch, so it is the current
+development state. To stay on a certain release, pull its version tag. Release tags have no leading
+`v`, e.g. `0.4.1`:
 
 ```bash
-docker pull akkudoktor/eos:v<version>
+docker pull akkudoktor/eos:<version>
 ```
+
+% At the first stable release after 0.4.2, remove this note and restore :latest in the pull and
+% run examples. Update the Quick Start and Docker update guide at the same time.
+(docker-latest-note)=
+
+:::{admonition} Note
+:class: note
+`latest` will track the newest stable version starting with the first stable release after 0.4.2. Until then it is
+an old development state that gets no updates. For a new installation, use `0.4.2` instead. If
+you already run `latest`, use `main` until then: `0.4.2` is older and drops settings that were added
+since.
+:::
 
 ### 2) Run the Container (M3)
 
@@ -216,6 +245,9 @@ docker pull akkudoktor/eos:v<version>
 ```bash
 docker run -d \
   --name akkudoktoreos \
+  --restart unless-stopped \
+  --stop-timeout 60 \
+  -v eos-data:/data \
   -p 8503:8503 \
   -p 8504:8504 \
   -e OPENBLAS_NUM_THREADS=1 \
@@ -228,8 +260,15 @@ docker run -d \
   --ulimit nproc=65535:65535 \
   --ulimit nofile=65535:65535 \
   --security-opt seccomp=unconfined \
-  akkudoktor/eos:latest
+  akkudoktor/eos:0.4.2
 ```
+
+`-v eos-data:/data` keeps the configuration and the measurements in the named volume `eos-data`. Without
+it, Docker creates a new, empty volume for every new container, and an update loses all data. If your
+container runs without it, see [Updating Docker Installation (M3)](update-page) before you remove it.
+
+For discovery of EOS via mDNS on Linux, use `--network host` instead of the port mappings, see
+[Docker with the host network](#network-discovery-docker-host).
 
 ### 3) Verify the Container is Running (M3)
 
@@ -265,7 +304,8 @@ You may use either method M1 or method M2 to get the source code.
 
      .. code-block:: powershell
 
-        docker compose up --build
+        docker compose build
+        .\docker-compose.ps1
 
   .. tab:: Linux
 
@@ -274,6 +314,13 @@ You may use either method M1 or method M2 to get the source code.
         docker compose up --build
 
 ```
+
+On Windows, `docker-compose.ps1` sets the data directory of the host and starts the container in the
+background.
+
+`docker-compose.yaml` runs EOS in a bridge network with port mapping. For discovery of EOS via
+mDNS on Linux, add the host network override `docker-compose.host.yaml`, see
+[Docker with the host network](#network-discovery-docker-host).
 
 ### 3) Verify the Container is Running (M4)
 
@@ -339,7 +386,7 @@ Config
 
 ### 6) Access EOSdash through an external reverse proxy (M5)
 
-Home Assistant Ingress needs no further setup. An external reverse proxy needs two
+Home Assistant Ingress needs no further setup. An external reverse proxy needs these
 settings, because EOSdash runs on its own port:
 
 1. Map the optional add-on port `8504` in:
@@ -355,6 +402,56 @@ settings, because EOSdash runs on its own port:
    `https://eos.example.com:8504`. EOS redirects to that address instead of guessing one
    from the request. Without it, EOS only redirects to hosts it knows, such as
    `localhost` or its own IP address, and answers with an error page otherwise.
+
+3. If browsers reach EOS by another address than EOSdash, also set `server.eos_public_url`, for
+   example to `https://eos.example.com`. The footer of EOSdash then links to that address. See
+   "Link from EOSdash to EOS" in the [server API documentation](../akkudoktoreos/serverapi.md).
+
+4. Let the proxy pass on the host the browser requested, for example with
+   `proxy_set_header Host $http_host;` in nginx. Otherwise EOSdash may refuse changes, see
+   "Address of changes" in the [server API documentation](../akkudoktoreos/serverapi.md).
+
+## NumPy X86_V2 startup error
+
+If the add-on or container repeatedly exits before EOS starts, look for this error in its log:
+
+```text
+RuntimeError: NumPy was built with baseline optimizations:
+(X86_V2) but your machine doesn't support:
+(X86_V2).
+```
+
+The traceback may start with `import pandas`, but the failure occurs while pandas imports NumPy.
+It means the installed NumPy binary cannot run on the CPU features visible to that process.
+EOS configuration, Home Assistant credentials and energy settings cannot resolve this import error.
+
+NumPy raised its default x86 CPU baseline to x86-64-v2 in
+[NumPy 2.4](https://numpy.org/doc/2.4/release/2.4.0-notes.html#modulate-dispatched-x86-cpu-features).
+See also [EOS issue #901](https://github.com/Akkudoktor-EOS/EOS/issues/901), where changing the
+virtual CPU model resolved the same startup failure.
+
+### Home Assistant or Docker in a virtual machine
+
+1. Check both the physical host's CPU capabilities and the CPU model assigned to the VM.
+   A modern host can still present a legacy CPU model to the guest.
+2. Back up the VM and record its current CPU settings. Shut the VM down before changing its
+   virtual CPU model.
+3. Configure the hypervisor to expose x86-64-v2 features to the guest. For example, in Proxmox,
+   select a supported `x86-64-v2` CPU model, or `host` passthrough when appropriate.
+   Choose a model compatible with all intended hosts if the VM may migrate between them.
+   The physical CPU must support the selected model; passthrough cannot add missing instructions.
+4. Start the VM again, then start EOS and check its log. The NumPy import error should disappear
+   if the required features are now exposed. Check any remaining startup errors separately.
+
+Changing only the EOS add-on configuration, reinstalling the same image or restarting the
+container with the same virtual CPU model does not expose additional CPU features.
+
+### Physical CPU without x86-64-v2 support
+
+The current amd64 binary dependencies require a compatible CPU. Run EOS on supported hardware
+instead; changing the hypervisor's advertised CPU model does not make an older physical CPU
+execute instructions it lacks. Downgrading individual NumPy/pandas dependencies is not the
+supported fix and can violate the project's locked dependency set.
 
 ## Helpful Docker Commands
 
@@ -384,12 +481,7 @@ docker rm -f akkudoktoreos
 
 ### Update to latest version
 
-```bash
-docker pull Akkudoktor-EOS/EOS:latest
-docker stop akkudoktoreos
-docker rm akkudoktoreos
-# Then run the container again with the run command
-```
+Follow [Updating Docker Installation (M3)](update-page) to choose the image tag and reuse your data volume.
 
 ### Solve docker DNS not working
 

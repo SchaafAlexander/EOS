@@ -1,6 +1,6 @@
 # Akkudoktor-EOS
 
-**Version**: `v0.4.2`
+**Version**: `v0.5.0`
 
 <!-- pyml disable line-length -->
 **Description**: This project provides a comprehensive solution for simulating and optimizing an energy system based on renewable energy sources. With a focus on photovoltaic (PV) systems, battery storage (batteries), load management (consumer requirements), heat pumps, electric vehicles, and consideration of electricity price data, this system enables forecasting and optimization of energy flow and costs over a specified period.
@@ -171,6 +171,8 @@ PVForecast starts at 00.00.00 today and is provided for 48 hours
 in 1-hour intervals. If no forecast values are available the missing ones
 at the start of the series are filled with the first available forecast value.
 
+The status is 503 if EOS has no PV forecast for today and tomorrow.
+
 Note:
     Set PVForecastAkkudoktor as provider, then update data with
     '/v1/prediction/update'
@@ -203,6 +205,8 @@ Deprecated: Electricity Market Price Prediction per Wh [amount/Wh].
 Electricity prices start at 00.00.00 today and are provided for 48 hours
 in 1-hour intervals. If no prices are available the missing ones at the
 start of the series are filled with the first available price.
+
+The status is 503 if EOS has no electricity price for today and tomorrow.
 
 Note:
     Electricity price charges are added.
@@ -352,6 +356,60 @@ Returns:
 
 ---
 
+## POST /v1/admin/database/pause
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_admin_database_pause_post_v1_admin_database_pause_post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_admin_database_pause_post_v1_admin_database_pause_post)
+<!-- pyml enable line-length -->
+
+Fastapi Admin Database Pause Post
+
+<!-- pyml disable line-length -->
+```python
+"""
+Pause the writes to the database, so that its files can be copied for a backup.
+
+EOS goes on planning and answering. It keeps changes in memory and saves them after the end of
+the pause: `POST /v1/admin/database/resume`, or by itself after one hour.
+
+Returns:
+    data (dict): `paused` is true. All running writes have ended.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## POST /v1/admin/database/resume
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_admin_database_resume_post_v1_admin_database_resume_post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_admin_database_resume_post_v1_admin_database_resume_post)
+<!-- pyml enable line-length -->
+
+Fastapi Admin Database Resume Post
+
+<!-- pyml disable line-length -->
+```python
+"""
+End the pause of the writes to the database.
+
+Returns:
+    data (dict): `paused` is false. `resumed` is false if there was no pause, e.g. because it
+        ended after one hour. A backup that ran at that time can contain a damaged database.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
 ## POST /v1/admin/database/save
 
 <!-- pyml disable line-length -->
@@ -440,7 +498,11 @@ Fastapi Admin Server Restart Post
 """
 Restart the server.
 
-Restart EOS properly by starting a new instance before exiting the old one.
+Restart EOS properly by starting a new instance before exiting the old one. As the main process
+of a container (PID 1) EOS restarts in the same process instead, so the container goes on.
+
+A container with an init process (`docker run --init`, `init: true` in Compose) ends at a
+restart: there EOS is not the main process. It needs a restart policy to start again.
 """
 ```
 <!-- pyml enable line-length -->
@@ -527,7 +589,7 @@ Returns:
 **Request Body**:
 
 - `application/json`: {
-  "$ref": "#/components/schemas/SettingsEOS"
+  "$ref": "#/components/schemas/SettingsEOS-Input"
 }
 
 **Responses**:
@@ -560,6 +622,101 @@ Returns:
 **Responses**:
 
 - **200**: Successful Response
+
+---
+
+## GET /v1/config/export
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_config_export_get_v1_config_export_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_config_export_get_v1_config_export_get)
+<!-- pyml enable line-length -->
+
+Fastapi Config Export Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Download the current configuration with passwords and tokens masked as ``***``.
+
+``ems.notify_url`` is masked, too. The file still names the location, addresses, user names and
+entity IDs: read it before publishing it. It has the content of the EOS configuration file,
+without default values and without values that only come from the environment or the command
+line.
+
+Returns:
+    configuration (SettingsEOS): The configuration, for ``PUT /v1/config/restore``.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## GET /v1/config/export/secrets
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_config_export_secrets_get_v1_config_export_secrets_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_config_export_secrets_get_v1_config_export_secrets_get)
+<!-- pyml enable line-length -->
+
+Fastapi Config Export Secrets Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Download a full backup of the current configuration, with readable passwords and tokens.
+
+Like ``GET /v1/config/export``, but the secrets are not masked. The answer is 403
+unless the environment variable ``EOS_CONFIG_EXPORT_SECRETS`` is ``true``.
+
+Returns:
+    configuration (SettingsEOS): The configuration, for ``PUT /v1/config/restore``.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## POST /v1/config/export/secrets
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_config_export_secrets_post_v1_config_export_secrets_post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_config_export_secrets_post_v1_config_export_secrets_post)
+<!-- pyml enable line-length -->
+
+Fastapi Config Export Secrets Post
+
+<!-- pyml disable line-length -->
+```python
+"""
+Download a full backup of the current configuration, encrypted with a password.
+
+Like ``GET /v1/config/export/secrets``, but the content is encrypted. This protects the file, not
+the endpoint: who requests the backup chooses the password. The answer is therefore 403 under the
+same condition.
+
+Returns:
+    backup: The encrypted configuration, for ``PUT /v1/config/restore``.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Request Body**:
+
+- `application/json`: {
+  "$ref": "#/components/schemas/ConfigEncryptRequest"
+}
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
 
 ---
 
@@ -630,6 +787,8 @@ Fastapi Config Reset Post
 """
 Reset the configuration to the EOS configuration file.
 
+If the file holds an invalid value, the answer is 400 and the configuration stays as it is.
+
 Returns:
     configuration (ConfigEOS): The current configuration after update.
 """
@@ -639,6 +798,53 @@ Returns:
 **Responses**:
 
 - **200**: Successful Response
+
+---
+
+## PUT /v1/config/restore
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_config_restore_put_v1_config_restore_put), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_config_restore_put_v1_config_restore_put)
+<!-- pyml enable line-length -->
+
+Fastapi Config Restore Put
+
+<!-- pyml disable line-length -->
+```python
+"""
+Replace the configuration by the one of an exported file.
+
+Settings the file does not hold get their default, and devices it does not hold are removed.
+Values that only come from the environment stay. A file of an older EOS version is migrated. A
+masked password or token keeps its current value. The configuration before is kept as a backup
+for ``PUT /v1/config/revert``. A configuration file that could not be loaded is replaced at once,
+and a copy of it is kept.
+
+For an encrypted backup, add its password to the content of the file as the field ``password``.
+
+The answer is 400 if the password is missing or wrong, or if the file holds no setting of EOS or
+an invalid value. The configuration then stays as it is.
+
+Returns:
+    result (ConfigRestoreResult): The values that have to be entered again, and the backup.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Request Body**:
+
+- `application/json`: {
+  "additionalProperties": true,
+  "type": "object",
+  "title": "Data",
+  "description": "Content of an exported configuration or its file."
+}
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
 
 ---
 
@@ -654,6 +860,8 @@ Fastapi Config Revert Put
 ```python
 """
 Revert the configuration to a EOS configuration backup.
+
+The answer is 404 for an unknown backup, and 400 if the backup holds an invalid value.
 
 Returns:
     configuration (ConfigEOS): The current configuration after revert.
@@ -896,6 +1104,58 @@ Get the latest energy management plan.
 
 ---
 
+## GET /v1/energy-management/reports
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_energy_management_reports_get_v1_energy-management_reports_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_energy_management_reports_get_v1_energy-management_reports_get)
+<!-- pyml enable line-length -->
+
+Fastapi Energy Management Reports Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+List retained EMS failure reports by UTC timestamp, newest first.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## GET /v1/energy-management/reports/{report_id}
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_energy_management_report_get_v1_energy-management_reports__report_id__get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_energy_management_report_get_v1_energy-management_reports__report_id__get)
+<!-- pyml enable line-length -->
+
+Fastapi Energy Management Report Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Review a local EMS failure report or download it for manual sharing.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `report_id` (path, required): No description provided.
+
+- `download` (query, optional): No description provided.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
 ## POST /v1/energy-management/run
 
 <!-- pyml disable line-length -->
@@ -977,6 +1237,35 @@ Health check endpoint to verify that the EOS server is alive.
 **Responses**:
 
 - **200**: Successful Response
+
+---
+
+## GET /v1/homeassistant/location
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/preview_the_home_assistant_location_v1_homeassistant_location_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/preview_the_home_assistant_location_v1_homeassistant_location_get)
+<!-- pyml enable line-length -->
+
+Preview the Home Assistant location
+
+<!-- pyml disable line-length -->
+```python
+"""
+Preview the home coordinates from Home Assistant without changing EOS.
+
+Uses the configured Home Assistant access or the add-on Supervisor, even when
+the measurement adapter is inactive. Only the two coordinates are returned.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **502**: Home Assistant did not provide valid coordinates
+
+- **503**: Home Assistant access is not configured
 
 ---
 
@@ -1144,6 +1433,9 @@ Get Energy
 ```python
 """
 Energy in Wh, with temporal coverage and quality; no missing-to-zero filling.
+
+Overlapping interval energy readings are left out; the intervals they touch carry
+the flag `overlapping_samples`.
 """
 ```
 <!-- pyml enable line-length -->
@@ -1178,6 +1470,9 @@ Get Household
 ```python
 """
 Site, household without EV, and base without separately measured devices.
+
+Overlapping interval energy readings are left out; the intervals they touch carry
+the flag `overlapping_samples`.
 """
 ```
 <!-- pyml enable line-length -->

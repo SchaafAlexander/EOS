@@ -15,6 +15,7 @@ from pydantic import Field, PrivateAttr, model_validator
 from akkudoktoreos.core.databaseabc import DatabaseTimestamp
 from akkudoktoreos.measurement.energy import energy_intervals
 from akkudoktoreos.measurement.quality import MeasurementSample, SampleQuality
+from akkudoktoreos.prediction.predictionabc import cache_request
 from akkudoktoreos.prediction.pvakkuadaptmodel import (
     AdaptivePVModel,
     apply_local_nowcast,
@@ -46,7 +47,7 @@ from akkudoktoreos.prediction.pvforecastakkudoktorlocal import (
     PVForecastAkkudoktorLocal,
     PVForecastAkkudoktorLocalCommonSettings,
 )
-from akkudoktoreos.utils.datetimeutil import to_datetime
+from akkudoktoreos.utils.datetimeutil import DateTime, to_datetime
 
 
 class PVForecastAdaptiveAkkudoktorCommonSettings(PVForecastAkkudoktorLocalCommonSettings):
@@ -169,17 +170,32 @@ class PVForecastAdaptiveAkkudoktor(
     def _settings(self) -> PVForecastAdaptiveAkkudoktorCommonSettings:
         return self.config.pvforecast.adaptive
 
-    def store(self) -> PVLearningStore:
-        """Reuse the EOS-backed archive, importing a legacy file only once."""
+    def _configured_store(self) -> tuple[str, str | None]:
+        """Output folder and database the learning store has to belong to."""
         output = (
             Path(self.config.general.data_folder_path) / self.config.general.data_output_subpath
         )
-        identity = (str(output), self.config.database.provider)
+        return str(output), self.config.database.provider
+
+    def store(self) -> PVLearningStore:
+        """Reuse the EOS-backed archive, importing a legacy file only once."""
+        identity = self._configured_store()
         with self._store_lock:
             if self._learning_store is None or self._store_identity != identity:
-                self._learning_store = PVLearningStore(output / "adaptive-pv" / "learning.sqlite3")
+                self._learning_store = PVLearningStore(
+                    Path(identity[0]) / "adaptive-pv" / "learning.sqlite3"
+                )
                 self._store_identity = identity
             return self._learning_store
+
+    async def save(self) -> bool:
+        """Save the forecast, and the learning data that a backup kept from being saved."""
+        saved = await super().save()
+        store = self._learning_store
+        # After a change of the database, the changes of the old one do not belong into the new one.
+        if store is not None and self._store_identity == self._configured_store():
+            await asyncio.to_thread(store.flush)
+        return saved
 
     def _signature(self) -> str:
         settings = {
@@ -337,6 +353,17 @@ class PVForecastAdaptiveAkkudoktor(
     def _horizon_days(self) -> tuple[int, int]:
         future, _ = super()._horizon_days()
         return future, 2
+
+    @cache_request(
+        "general/latitude",
+        "general/longitude",
+        "prediction/hours",
+        "prediction/historic_hours",
+        "pvforecast/adaptive",
+    )
+    def _request_local_forecast(self) -> Any:
+        """Fetch the weather for the adaptive settings, or reuse the cached response."""
+        return self._fetch_open_meteo(self._settings)
 
     def _weather_frame(self, data: dict[str, Any]) -> pd.DataFrame:
         """Preserve radiation gaps, coherent D2 rows and a finite regional transition."""
@@ -606,6 +633,8 @@ class PVForecastAdaptiveAkkudoktor(
             2,
             settings.learning_days,
             settings.min_training_days,
+            settings.calibration_outage_filter_enabled,
+            settings.calibration_outage_threshold,
             settings.validation_days,
             settings.min_validation_days,
             settings.min_validation_samples,
@@ -678,6 +707,11 @@ class PVForecastAdaptiveAkkudoktor(
                 learning_days=settings.learning_days,
                 min_days=settings.min_training_days,
                 half_life_days=14,
+                outage_threshold=(
+                    settings.calibration_outage_threshold
+                    if settings.calibration_outage_filter_enabled
+                    else 0.0
+                ),
                 allow_partial_days=plane.curtailment_sensitive
                 or bool(plane.curtailment_key or plane.learning_guard_key),
             )
@@ -1151,6 +1185,72 @@ class PVForecastAdaptiveAkkudoktor(
         responses = await asyncio.to_thread(self._responses, signature, issue, models)
         observed = await asyncio.to_thread(self._measurements, issue, 2)
         await asyncio.to_thread(store.resolve, signature, observed, issue)
+        # In a worker thread: the calculation takes seconds, on the event loop it would stop
+        # the REST API meanwhile.
+        records, snapshots, long_snapshots, status = await asyncio.to_thread(
+            self._forecast_records,
+            data,
+            raw,
+            sky,
+            models,
+            responses,
+            observed,
+            signature,
+            issue,
+            weather_digest,
+        )
+        for date_time, values in records:
+            await self.update_value(date_time, values)
+        await asyncio.to_thread(
+            store.remember,
+            signature,
+            pd.Timestamp(to_datetime(in_timezone=self.config.general.timezone)),
+            snapshots,
+            self.config.general.timezone,
+        )
+        await asyncio.to_thread(
+            store.remember_long, signature, pd.Timestamp.now(tz="UTC"), long_snapshots
+        )
+        self.update_datetime = to_datetime(issue.to_pydatetime())
+        logger.info(
+            "Adaptive PV: {}; {} training days; {} trained leads",
+            status["state"],
+            status["training_days"],
+            status["trained_leads"],
+        )
+
+    def _forecast_records(
+        self,
+        data: dict[str, Any],
+        raw: pd.DataFrame,
+        sky: pd.DataFrame,
+        models: dict[str, Any],
+        responses: dict[str, Any],
+        observed: pd.DataFrame,
+        signature: str,
+        issue: pd.Timestamp,
+        weather_digest: str,
+    ) -> tuple[list[tuple[DateTime, dict[str, Any]]], list[Any], list[Any], dict[str, Any]]:
+        """Calculate the corrected forecast; changes no records.
+
+        Args:
+            data: The Open-Meteo response.
+            raw: Modelled power per plane.
+            sky: Modelled power per plane under a clear sky.
+            models: Daily short-term models.
+            responses: Validated long-term responses.
+            observed: Measurements of the last two days.
+            signature: Signature of the physical model.
+            issue: Time of the forecast.
+            weather_digest: Key of the archived weather.
+
+        Returns:
+            Date-time and values of each record, the candidates and the long-term candidates
+            to remember for the validation, and the diagnostics.
+        """
+        planes = self.config.pvforecast.planes or []
+        keys = self._plane_keys()
+        future = raw.index >= issue.tz_convert("UTC").floor("15min")
         calibrated, clear = raw.copy(), sky.copy()
         calibrated_dc = pd.DataFrame(index=raw.index)
         for plane in self._learning_planes():
@@ -1277,8 +1377,8 @@ class PVForecastAdaptiveAkkudoktor(
             return frame.mul(factor, axis=0)
 
         candidates = {method: limit(frame) for method, frame in candidates.items()}
-        long_candidates, members, long_dc = await asyncio.to_thread(
-            self._long_candidates, data, calibrated, clear, calibrated_dc, models, responses, issue
+        long_candidates, members, long_dc = self._long_candidates(
+            data, calibrated, clear, calibrated_dc, models, responses, issue
         )
         long_candidates = {
             method: limit(frame.loc[future_index, keys])
@@ -1325,9 +1425,8 @@ class PVForecastAdaptiveAkkudoktor(
         diagnostic_frame = pd.DataFrame(
             dict(solar_elevation=raw.solar_elevation.reindex(future_index))
         )
-        status = await asyncio.to_thread(
-            self._diagnostics, signature, issue, models, observed, diagnostic_frame
-        )
+        status = self._diagnostics(signature, issue, models, observed, diagnostic_frame)
+        records = []
         snapshots = []
         long_snapshots = []
         for timestamp in future_index:
@@ -1403,54 +1502,42 @@ class PVForecastAdaptiveAkkudoktor(
                     ),
                 )
             )
-            await self.update_value(
-                to_datetime(timestamp.to_pydatetime()),
-                {
-                    "pvforecast_ac_power": round(power, 1),
-                    "pvforecast_dc_power": round(float(chosen_dc.loc[timestamp].sum()), 1),
-                    "pvforecast_adaptive_raw_ac_power": round(values["plant_raw_w"], 1),
-                    "pvforecast_adaptive_calibrated_ac_power": round(
-                        values["plant_calibrated_w"], 1
-                    ),
-                    "pvforecast_adaptive_nowcast_delta": round(
-                        power - values["plant_calibrated_w"], 1
-                    ),
-                    "pvforecast_adaptive_reference_power": round(values["reference_adaptive_w"], 1),
-                    "pvforecast_adaptive_training_days": status["training_days"],
-                    "pvforecast_adaptive_training_samples": min(
-                        models["training_counts"].values(), default=0
-                    ),
-                    "pvforecast_adaptive_state_code": status["state_code"],
-                    "pvforecast_adaptive_weather_weight": float(
-                        raw.loc[timestamp, "weather_weight"]
-                    ),
-                    "pvforecast_adaptive_solar_ac_power": values["plant_solar_w"],
-                    "pvforecast_adaptive_weather_ac_power": values["plant_weather_w"],
-                    "pvforecast_adaptive_long_validation_days": min(
-                        (
-                            value["days"]
-                            for group in responses["selection"].values()
-                            for value in group.values()
+            records.append(
+                (
+                    to_datetime(timestamp.to_pydatetime()),
+                    {
+                        "pvforecast_ac_power": round(power, 1),
+                        "pvforecast_dc_power": round(float(chosen_dc.loc[timestamp].sum()), 1),
+                        "pvforecast_adaptive_raw_ac_power": round(values["plant_raw_w"], 1),
+                        "pvforecast_adaptive_calibrated_ac_power": round(
+                            values["plant_calibrated_w"], 1
                         ),
-                        default=0,
-                    ),
-                    "pvforecast_adaptive_long_active": float(long_active.loc[timestamp]),
-                },
+                        "pvforecast_adaptive_nowcast_delta": round(
+                            power - values["plant_calibrated_w"], 1
+                        ),
+                        "pvforecast_adaptive_reference_power": round(
+                            values["reference_adaptive_w"], 1
+                        ),
+                        "pvforecast_adaptive_training_days": status["training_days"],
+                        "pvforecast_adaptive_training_samples": min(
+                            models["training_counts"].values(), default=0
+                        ),
+                        "pvforecast_adaptive_state_code": status["state_code"],
+                        "pvforecast_adaptive_weather_weight": float(
+                            raw.loc[timestamp, "weather_weight"]
+                        ),
+                        "pvforecast_adaptive_solar_ac_power": values["plant_solar_w"],
+                        "pvforecast_adaptive_weather_ac_power": values["plant_weather_w"],
+                        "pvforecast_adaptive_long_validation_days": min(
+                            (
+                                value["days"]
+                                for group in responses["selection"].values()
+                                for value in group.values()
+                            ),
+                            default=0,
+                        ),
+                        "pvforecast_adaptive_long_active": float(long_active.loc[timestamp]),
+                    },
+                )
             )
-        await asyncio.to_thread(
-            store.remember,
-            signature,
-            pd.Timestamp(to_datetime(in_timezone=self.config.general.timezone)),
-            snapshots,
-            self.config.general.timezone,
-        )
-        await asyncio.to_thread(
-            store.remember_long, signature, pd.Timestamp.now(tz="UTC"), long_snapshots
-        )
-        self.update_datetime = to_datetime(issue.to_pydatetime())
-        logger.info(
-            "Adaptive PV: {}; {} training days; {} trained leads",
-            status["state"],
-            status["training_days"],
-            status["trained_leads"],
-        )
+        return records, snapshots, long_snapshots, status

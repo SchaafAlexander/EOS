@@ -20,6 +20,7 @@ ALLOWED_PREFIXES = [
     "http://", "https://",            # external URLs
     "mailto:", "tel:",                # contact URLs
     "#",                              # anchor links
+    "data:",                          # embedded content, not a link
 ]
 
 
@@ -84,6 +85,8 @@ def collect_testable_routes(app):
     urls = []
     for r in app.routes:
         if not hasattr(r, "path"):
+            continue
+        if "GET" not in getattr(r, "methods", ()):
             continue
         path = r.path
 

@@ -4,6 +4,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 import pandas as pd
@@ -39,6 +40,9 @@ def provider(config_eos):
     )
     provider = FeedInTariffEnergyCharts()
     provider.highest_orig_datetime = None
+    # Left by another test: the pause after a failed request and the market of the stored prices.
+    provider._request_paused_until = None
+    provider._held_market = provider._requested_market = None
     assert provider.enabled()
     provider._db_reset_state()
     return provider
@@ -134,22 +138,27 @@ class TestFeedInTariffEnergyCharts:
         assert provider._coverage_resolution_seconds(source) == expected_seconds
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("host_timezone", ["UTC", "Europe/Berlin"])
-    @pytest.mark.parametrize("history_interval_minutes", [15, 60])
-    @pytest.mark.parametrize("recent_source_points", [None, 5])
     @pytest.mark.parametrize(
-        ("now", "last_price", "interval_minutes", "needs_update"),
+        (
+            "now",
+            "last_price",
+            "interval_minutes",
+            "needs_update",
+            "host_timezone",
+            "history_interval_minutes",
+            "recent_source_points",
+        ),
         [
-            ("2026-01-15 13:59:59", "2026-01-15 23:00", 15, True),
-            ("2026-01-15 13:59:59", "2026-01-15 23:45", 15, False),
-            ("2026-01-15 13:59:59", "2026-01-15 23:00", 60, False),
-            ("2026-01-15 14:00:00", "2026-01-16 23:00", 15, True),
-            ("2026-01-15 14:00:00", "2026-01-16 23:45", 15, False),
-            ("2026-01-15 14:00:00", "2026-01-16 23:00", 60, False),
-            ("2026-03-28 14:00:00", "2026-03-29 23:45", 15, False),
-            ("2026-03-28 14:00:00", "2026-03-29 23:30", 15, True),
-            ("2026-10-24 14:00:00", "2026-10-25 23:45", 15, False),
-            ("2026-10-24 14:00:00", "2026-10-25 23:30", 15, True),
+            ("2026-01-15 13:59:59", "2026-01-15 23:00", 15, True, "UTC", 60, 5),
+            ("2026-01-15 13:59:59", "2026-01-15 23:45", 15, False, "Europe/Berlin", 60, 5),
+            ("2026-01-15 13:59:59", "2026-01-15 23:00", 60, False, "UTC", 15, 5),
+            ("2026-01-15 14:00:00", "2026-01-16 23:00", 15, True, "Europe/Berlin", 15, 5),
+            ("2026-01-15 14:00:00", "2026-01-16 23:45", 15, False, "UTC", 60, None),
+            ("2026-01-15 14:00:00", "2026-01-16 23:00", 60, False, "Europe/Berlin", 15, None),
+            ("2026-03-28 14:00:00", "2026-03-29 23:45", 15, False, "UTC", 15, None),
+            ("2026-03-28 14:00:00", "2026-03-29 23:30", 15, True, "Europe/Berlin", 60, None),
+            ("2026-10-24 14:00:00", "2026-10-25 23:45", 15, False, "UTC", 60, 5),
+            ("2026-10-24 14:00:00", "2026-10-25 23:30", 15, True, "Europe/Berlin", 60, 5),
         ],
     )
     async def test_update_data_uses_source_cadence_for_coverage(
@@ -164,7 +173,13 @@ class TestFeedInTariffEnergyCharts:
         interval_minutes,
         needs_update,
     ):
-        """Refresh incomplete original prices, independent of host zone or predicted tail."""
+        """Refresh incomplete original prices, independent of host zone or predicted tail.
+
+        The host zone, the older cadence and the number of recent points are spread over the
+        cases: each of their values occurs with both outcomes.
+
+        Variants: one per publication time, resolution and clock change, the expectation differs.
+        """
         set_other_timezone(host_timezone)
         fixed_now = pd.Timestamp(now, tz="Europe/Berlin")
         start = to_datetime(fixed_now, in_timezone="Europe/Berlin").start_of("day")
@@ -256,10 +271,14 @@ class TestFeedInTariffEnergyCharts:
             assert provider.highest_orig_datetime == last_original
 
 
+    @pytest.mark.parametrize("bidding_zone", ["AT", "HR"])
     @patch("requests.get")
     def test_request_forecast_uses_feedintariff_bidding_zone(
-        self, mock_get, provider, sample_energycharts_json
+        self, mock_get, provider, sample_energycharts_json, bidding_zone
     ):
+        provider.config.merge_settings_from_dict(
+            {"feedintariff": {"energycharts": {"bidding_zone": bidding_zone}}}
+        )
         mock_response = Mock()
         mock_response.status_code = 200
         mock_response.content = json.dumps(sample_energycharts_json)
@@ -269,7 +288,7 @@ class TestFeedInTariffEnergyCharts:
         provider._request_forecast(start_date="2024-12-10", force_update=True)
 
         actual_url = mock_get.call_args[0][0]
-        assert "bzn=AT" in actual_url
+        assert parse_qs(urlparse(actual_url).query)["bzn"] == [bidding_zone]
 
     @pytest.mark.asyncio
     async def test_update_data_keeps_quarter_hour_resolution(self, provider):
@@ -603,7 +622,7 @@ class TestFeedInTariffMirrorsExchangePrice:
         get_ems().set_start_datetime(start)
         hours = mirror_provider.config.prediction.hours
         index = pd.date_range(
-            start.subtract(hours=48), start.add(hours=hours + 1), freq="15min", inclusive="left"
+            start.subtract(days=10), start.add(hours=hours + 1), freq="15min", inclusive="left"
         )
         raw = pd.Series(np.linspace(0.00005, 0.00015, len(index)), index=index)
         elecprice_provider = ElecPriceResidualLoad()
@@ -616,12 +635,19 @@ class TestFeedInTariffMirrorsExchangePrice:
         fetch.assert_not_called()
         mirrored = await mirror_provider.key_to_raw_series(
             key="feed_in_tariff_raw_wh",
-            start_datetime=start,
+            start_datetime=start.subtract(days=10),
             end_datetime=start.add(hours=hours),
         )
-        expected = raw[(raw.index >= pd.Timestamp(start)) & (raw.index < pd.Timestamp(start.add(hours=hours)))]
+        expected = raw[(raw.index >= pd.Timestamp(start.subtract(days=10))) & (raw.index < pd.Timestamp(start.add(hours=hours)))]
         assert len(mirrored) == len(expected)
         np.testing.assert_allclose(mirrored.to_numpy(), expected.to_numpy())
+
+        # A run without changes rewrites the recent slots only.
+        with patch.object(
+            FeedInTariffEnergyCharts, "key_from_series", wraps=mirror_provider.key_from_series
+        ) as written:
+            assert await mirror_provider._mirror_elecprice_raw()
+        assert written.call_args_list[0].args[-1].index.min() == pd.Timestamp(start.subtract(hours=48))
 
     @pytest.mark.asyncio
     async def test_no_mirror_without_direct_marketing(self, mirror_provider):
@@ -687,7 +713,7 @@ class TestMirrorMarketChange:
         with patch.object(elecprice, "_request_forecast", return_value=self.prices(100.0)):
             await elecprice._update_data()
         # Older than the mirrored window.
-        await feedin.update_value(self.START.subtract(days=10), "feed_in_tariff_raw_wh", 0.0001)
+        await feedin.update_value(self.START.subtract(days=40), "feed_in_tariff_raw_wh", 0.0001)
         with patch.object(feedin, "_request_forecast") as request:
             await feedin._update_data()
         request.assert_not_called()

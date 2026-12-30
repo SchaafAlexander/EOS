@@ -103,14 +103,18 @@ def request_for(interval: int, soc: Mapping[str, float], **kwargs: Any) -> Plann
 
 @pytest.mark.asyncio
 async def test_two_batteries_two_vehicles_and_a_heat_pump(
-    ems_world: EnergyManagement, config_eos: ConfigEOS, thermal_world: dict[str, Any]
+    ems_world: EnergyManagement,
+    config_eos: ConfigEOS,
+    thermal_world: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     devices = {
         **MANY_DEVICES,
         "batteries": NO_PV_SWITCH,
         "heat_sources": THERMAL_DEVICES["heat_sources"],
     }
-    configure(config_eos, devices, extra=THERMAL)
+    # The next run starts only after the validity of the thermal plan has ended.
+    configure(config_eos, devices, extra={**THERMAL, "ems": {"interval": 1800}})
     soc = {"bat1": 40, "bat2": 70, "ev1": 20, "ev2": 30}
     begun = time.perf_counter()
     solution = await ems_world.run(
@@ -134,6 +138,7 @@ async def test_two_batteries_two_vehicles_and_a_heat_pump(
     }
     thermal = ems_world.thermal_plans()
     assert len(thermal) == 1 and thermal[0].zone_id == "living"
+    assert "thermal plan is valid for 1800 s, but the next run starts after 1800 s" in caplog.text
     # The search checks its plan against the allowed values; the solution carries no violation
     # and no penalty for the comfort band.
     assert solution.objective["comfort_penalty_eur"] == pytest.approx(0.0, abs=1e-6)
@@ -635,3 +640,57 @@ async def test_an_empty_soc_range_ends_the_run_without_a_new_plan(
     for name, answer in answers().items():
         assert answer["generated_at"] != answered[name]["generated_at"], name
     assert last_run() != first_run
+
+
+class TestPredictionRefresh:
+    """One successful update of the predictions per run of the energy management."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first_update_fails", [False, True])
+    async def test_the_run_updates_the_predictions_once(
+        self,
+        ems_world: EnergyManagement,
+        config_eos: ConfigEOS,
+        monkeypatch: pytest.MonkeyPatch,
+        first_update_fails: bool,
+    ) -> None:
+        """A failed update is tried once more by the planning; standalone requests update."""
+        configure(config_eos, {"inverters": {"pv": {"battery_id": None}}}, horizon=2)
+        update = AsyncMock(
+            side_effect=[RuntimeError("provider unavailable"), None] if first_update_fails else None
+        )
+        prediction = Mock(update_data=update)
+        monkeypatch.setattr(EnergyManagement, "prediction", prediction)
+        monkeypatch.setattr(PlanningRequest, "prediction", prediction)
+        values = {
+            "pvforecast_ac_power": 0.0,
+            "loadforecast_power_w": 100.0,
+            "elecprice_marketprice_wh": 0.0003,
+            "feed_in_tariff_wh": 0.0,
+        }
+
+        async def read(_prediction: Any, *, key: str, **kwargs: Any) -> np.ndarray:
+            return np.full(48, values[key])
+
+        monkeypatch.setattr(grid_module, "bounded_forecast_array", read)
+        result = await ems_world.run(start_datetime=START, mode=EnergyManagementMode.OPTIMIZATION)
+        assert isinstance(result, Ohmrakel42Solution)
+        assert update.await_count == (2 if first_update_fails else 1)
+
+        # A request outside of the energy management updates the predictions every time.
+        update.side_effect = None
+        update.reset_mock()
+        request = PlanningRequest()
+        for _ in range(2):
+            assert (await request.resolve()).problem is not None
+        assert update.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_force_enable_does_not_run_adapters_that_are_not_selected(
+    ems_world: EnergyManagement, config_eos: ConfigEOS
+) -> None:
+    """It is about prediction providers: an adapter changes settings and controls devices."""
+    await ems_world.run(mode=EnergyManagementMode.PREDICTION, force_enable=True)
+    assert ems_world.prediction.update_data.await_args.kwargs["force_enable"] is True
+    ems_world.adapter.update_data.assert_awaited_once_with()

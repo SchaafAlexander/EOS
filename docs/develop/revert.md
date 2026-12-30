@@ -84,7 +84,9 @@ If your configuration changed since the downgrade, you may restore a previous ba
 
     or
 
-    Admin → configuration → Import from file
+    Admin → configuration → Restore from upload
+
+    Older versions only have "Import from file". It keeps all settings that the file does not hold.
 
 - via **REST**
 
@@ -97,19 +99,23 @@ If your configuration changed since the downgrade, you may restore a previous ba
 ### 1) Pull the desired image version (M3/M4)
 
 ```bash
-docker pull akkudoktor/eos:v<version>
+docker pull akkudoktor/eos:<version>
 ```
 
-Example:
+Example (release tags have no leading `v`):
 
 ```bash
-docker pull akkudoktor/eos:v0.1.0
+docker pull akkudoktor/eos:0.4.0
 ```
 
 ### 2) Stop and remove the current container (M3/M4)
 
+A container without a named volume or a mounted directory for `/data` loses its configuration and
+measurements here. Save them first as described in
+[Updating Docker Installation (M3)](update-page).
+
 ```bash
-docker stop akkudoktoreos
+docker stop -t 60 akkudoktoreos
 docker rm akkudoktoreos
 ```
 
@@ -129,7 +135,9 @@ If needed, you may restore a configuration backup:
 
     or
 
-    Admin → configuration → Import from file
+    Admin → configuration → Restore from upload
+
+    Older versions only have "Import from file". It keeps all settings that the file does not hold.
 
 - via **REST**
 
