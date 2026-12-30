@@ -5,11 +5,11 @@
 # The Akkudoktor-EOS add-on repo is special because there is only one add-on and it is in
 # the root directory (no add-on folder as usual).
 
-name: "Akkudoktor-EOS"
+name: "Akkudoktor-EOS TEST"
 version: "0.4.2"
 slug: "eos"
-description: "Akkudoktor-EOS add-on"
-url: "https://github.com/Akkudoktor-EOS/EOS"
+description: "Akkudoktor-EOS TEST build of 0.4.2, not an official release"
+url: "https://github.com/SchaafAlexander/EOS/tree/test-ha/v0.5.0"
 
 arch:
   - aarch64
